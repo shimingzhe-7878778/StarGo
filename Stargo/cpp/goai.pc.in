@@ -1,0 +1,13 @@
+# MIT License
+# Copyright (c) 2026 GoAI Project
+
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: GoAI Backend
+Description: Go AI Backend - Cross-platform C++ Library for Go Game AI
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lgoai
+Cflags: -I${includedir}/goai
