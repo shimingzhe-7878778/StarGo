@@ -40,10 +40,10 @@ class AGSDataset(Dataset):
         return self.boards[idx], self.scores[idx]
 
 class AGSNetwork(nn.Module):
-    """Simple CNN for AGS evaluation."""
-    def __init__(self, board_size=19):
+    """CNN for AGS evaluation (Standard 3-channel input: Black, White, Empty)."""
+    def __init__(self, board_size=19, input_channels=3):
         super().__init__()
-        self.conv1 = nn.Conv2d(3, 32, 3, padding=1)
+        self.conv1 = nn.Conv2d(input_channels, 32, 3, padding=1)
         self.conv2 = nn.Conv2d(32, 64, 3, padding=1)
         self.fc1 = nn.Linear(64 * board_size * board_size, 256)
         self.fc2 = nn.Linear(256, 1)
@@ -57,13 +57,33 @@ class AGSNetwork(nn.Module):
         return torch.sigmoid(self.fc2(x))
 
 class AGSTrainer:
-    """Trainer for AGS model."""
-    def __init__(self, board_size=19, batch_size=128, lr=1e-3):
+    """Trainer for AGS model with resume support."""
+    def __init__(self, board_size=19, batch_size=128, lr=1e-3, model_name="ags_latest"):
         self.device = torch.device('cpu')
         self.model = AGSNetwork(board_size).to(self.device)
         self.optimizer = optim.Adam(self.model.parameters(), lr=lr)
         self.criterion = nn.MSELoss()
         self.batch_size = batch_size
+        self.model_name = model_name
+        self.start_game_count = 0
+        
+        self._try_load_checkpoint()
+
+    def _try_load_checkpoint(self):
+        """Try to load existing checkpoint for resume training / 尝试加载已有检查点以支持续训"""
+        model_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "ags")
+        path = os.path.join(model_root, f"{self.model_name}.pth")
+        
+        if os.path.exists(path):
+            print(f"[+] Loading existing AGS model: {path} / 加载已有 AGS 模型")
+            try:
+                checkpoint = torch.load(path, map_location=self.device)
+                self.model.load_state_dict(checkpoint['model_state_dict'])
+                self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+                self.start_game_count = checkpoint.get('game_count', 0)
+                print(f"[✓] Model loaded. Resuming from game {self.start_game_count} / 模型已加载，从第 {self.start_game_count} 局继续")
+            except Exception as e:
+                print(f"[!] Failed to load model: {e} / 加载模型失败")
 
     def train_epoch(self, dataset, num_epochs=1, log_interval=100):
         loader = DataLoader(dataset, batch_size=self.batch_size, shuffle=True)
@@ -75,7 +95,8 @@ class AGSTrainer:
                 boards, scores = boards.to(self.device), scores.to(self.device)
                 self.optimizer.zero_grad()
                 outputs = self.model(boards).squeeze()
-                loss = self.criterion(outputs, scores)
+                # Ensure dimensions match for MSE loss / 确保维度匹配以计算 MSE
+                loss = self.criterion(outputs, scores.view_as(outputs))
                 loss.backward()
                 self.optimizer.step()
                 total_loss += loss.item()
@@ -84,11 +105,16 @@ class AGSTrainer:
                     print(f"  Epoch {epoch+1}, Step {steps}, Loss: {loss.item():.4f}")
         return total_loss / max(steps, 1)
 
-    def save_checkpoint(self, name="ags_latest"):
-        os.makedirs("../models/ags", exist_ok=True)
-        path = f"../models/ags/{name}.pth"
+    def save_checkpoint(self, name=None, game_count=0):
+        """Save model checkpoint with progress tracking / 保存包含进度信息的模型检查点"""
+        save_name = name or self.model_name
+        model_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "ags")
+        os.makedirs(model_root, exist_ok=True)
+        path = os.path.join(model_root, f"{save_name}.pth")
+        
         torch.save({
             'model_state_dict': self.model.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(),
+            'game_count': game_count
         }, path)
-        print(f"[✓] AGS model saved to {path}")
+        print(f"[✓] AGS model saved to {path} (Games: {game_count}) / 模型已保存")

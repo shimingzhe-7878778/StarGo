@@ -9,17 +9,17 @@ class SGFParser:
     """Simple SGF parser for Stargo."""
     
     def _parse_content(self, content):
-        moves = re.findall(r';[BW]\[([a-z]{2})\]', content)
+        """Parse SGF content and return a list of board states."""
+        moves = re.findall(r';([BW])\[([a-z]{2})\]', content)
         board_states = []
         board = np.zeros((19, 19), dtype=np.int8)
         
-        for move in moves:
+        for player_char, move in moves:
             if len(move) == 2:
                 x = ord(move[0]) - ord('a')
                 y = ord(move[1]) - ord('a')
                 if 0 <= x < 19 and 0 <= y < 19:
-                    player = 1 if 'B[' in content[content.index(move)-2:content.index(move)+2] else 2
-                    # Simplified parsing logic for demonstration
+                    player = 1 if player_char == 'B' else 2
                     board[y][x] = player
                     board_states.append(board.copy())
         
