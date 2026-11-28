@@ -1,0 +1,24 @@
+[package]
+name = "stargo"
+version = "0.1.0"
+edition = "2021"
+description = "STARGO modular Go AI - Rust training-program prototype (simplified logic, full module & data interaction)"
+license = "MIT"
+
+[[bin]]
+name = "stargo"
+path = "src/main.rs"
+
+[dependencies]
+# data pipeline: .tgz (tar+gzip) -> .npz (zip) -> .npy (numpy binary)
+flate2 = "1"
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+# error handling + logging
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+lto = true
+codegen-units = 1

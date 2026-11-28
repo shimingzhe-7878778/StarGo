@@ -1,0 +1,129 @@
+# STARGO 训练程序原型（Rust）
+
+论文 `../论文.txt`（*A Modular AI Game-Playing Architecture Based on Static
+Frozen Backbone and Multi-Process Isolation for Computer Go*）中 STARGO 架构的
+**Rust 训练程序原型**。
+
+设计原则（用户指定）：
+- **各个模块必须直接到位**：架构里出现的每个模块都有对应的 Rust 类型与真实
+  输入/输出契约，模块之间的数据流全部接通。
+- **简化逻辑 + 真实学习动力学**：神经计算用小线性/MLP 桩代替（不建 CNN+Swin、
+  不自研 autodiff 框架、不上 GPU），但核心网络（f_θ、g_φ、d_ψ、路由）实现
+  **手写反向传播 + SGD**（`Mlp::forward_train`/`backward_train`/`apply_update`），
+  loss 随轮次真实下降；辅助模块（Titans、LoRA、规则专家、元控制器）保留占位
+  `step`。手写反传经 **f64 有限差分**单元测试严格校验。
+- **数据交互真实**：`.tgz → .npz → .npy` 解析真实自博弈归档；围棋规则引擎
+  （合法着/落子/提子/自杀/一点劫/位置超劫/比目·计点）与 D4 规范化 Zobrist
+  哈希为真实实现。
+
+## 构建与运行
+
+```bash
+cd engine
+cargo build
+# 用真实归档跑 3 轮（默认 data/2026-01-01npzs.tgz，流式读 4 个 npz = 184 样本）
+cargo run -- --archive ../data/2026-01-01npzs.tgz --max-npz 4 --epochs 3
+# 单元测试（围棋规则引擎 + Zobrist + npy 解析）
+cargo test --lib
+```
+
+主要参数：`--archive/-a`、`--max-npz/-n`（0=全部）、`--epochs/-e`、`--lr`、
+`--seed`、`--simulations/-s`。
+
+## 目录结构
+
+```
+engine/src/
+├── main.rs              # 入口：数据管线自检 + run_training
+├── lib.rs               # 模块树
+├── config.rs            # 命令行配置
+├── rng.rs               # SplitMix64 确定性 PRNG
+├── nn.rs                # 小线性/MLP（含手写反传+SGD）+ softmax/KL/MSE/BCE/Spearman/cosine
+├── types.rs             # 模块间数据流类型 + extract_raw_feature（真实字段→64维特征）
+├── go/                  # 围棋核心（真实）
+│   ├── board.rs         #   19×19 棋盘 / 361+提 着法空间 / 提子计数
+│   ├── rule_engine.rs   #   合法着、落子、提子、自杀、一点劫 + 位置超劫(PositionHistory)
+│   ├── scoring.rs       #   比目(中国规则) / 计点(日本规则) + 死子 + 胜负判定
+│   ├── zobrist.rs       #   D4 规范化 Zobrist 哈希（SG-MAS 键）+ raw_key(超劫)
+│   └── game.rs          #   随机合法棋局生成器（推理路径的数据源）
+├── data/                # 数据管线（真实）
+│   ├── npy.rs           #   .npy 二进制解析（v1.0/v2.0，u1/i1/i2/f4）
+│   ├── npz.rs           #   .npz（zip）成员解码
+│   ├── tgz.rs           #   .tgz（tar+gzip）流式读取 .npz
+│   ├── sample.rs        #   7 字段 → 类型化 Sample
+│   └── dataset.rs       #   按归档组装训练批
+├── modules/             # 全部神经模块（接口真实 / 计算简化 / 更新占位）
+│   ├── backbone.rs      #   静态冻结混合主干（frozen，step 为空）
+│   ├── titans.rs        #   Titans 长期记忆（惊喜度 + 动量门控校正）
+│   ├── lora.rs          #   5 个 LoRA 风格分支 + 神经达尔文主义进化（占位）
+│   ├── routing.rs       #   联邦路由（离线基 + 在线适配 + 路由头）
+│   ├── search_policy.rs #   f_θ 搜索策略网络（KL 训练）
+│   ├── lookahead.rs     #   g_φ 前瞻网络（风格编码器 + 对手代理 + 规则引擎前瞻）
+│   ├── decision.rs      #   d_ψ 决策网络（+ 主动预算协商）
+│   ├── rule_expert.rs   #   规则专家合规门（一票否决，离线冻结）
+│   ├── fusion.rs        #   双层加权积融合 + DFPN 覆盖（DFPN 桩）
+│   ├── meta_controller.rs#  元控制器（缓冲池 + PSI 收缩 + 熔断）
+│   ├── hardware.rs      #   硬件适配器（cgroups/PSI 抽象，模拟）
+│   ├── drift.rs         #   分布漂移监测（简化 Wasserstein + 学习率缩放）
+│   └── cognition.rs     #   认知校准（冻结评估器 + L_calib）
+├── search/
+│   ├── mcts.rs          #   MCTS 空壳（f_θ 选择 + g_φ 规则引擎前瞻）
+│   └── lfcs.rs          #   LFCS 无锁并发调度（公告板 + 钉住内存 + 看门狗）
+├── memory/
+│   └── sg_mas.rs        #   SG-MAS 局内情景记忆（Zobrist 键 + 融合相似度 + 漏斗 + 双通道）
+└── training/
+    ├── engine.rs        #   TrainingEngine：组装全部模块，驱动两条数据流
+    ├── main_loop.rs     #   run_training：Algorithm 11 主环
+    └── report.rs        #   每轮统计 + 运行报告
+```
+
+## 两条数据流（Algorithm 11）
+
+1. **训练路径** `train_on_sample`（真实 npz 数据）：
+   `特征(64) → backbone → Titans → LoRA → 组合 F_final → 路由权重`，然后
+   f_θ/g_φ/d_ψ/路由 各自对样本标签算**真实 loss 并做真实 SGD 更新**
+   （f_θ 用 KL、g_φ 用混合 MSE、d_ψ 用 MSE、路由用交叉熵对齐分支胜率）；
+   规则专家/Titans/LoRA/元控制器 保留占位 `step`。
+2. **推理路径** `inference_pass`（合成规则引擎棋局的每个局面）：
+   `局面 → 特征 → 路由 → LFCS 激活 → MCTS(f_θ 选择 + g_φ 前瞻) → 规则专家合规门
+   → 融合 → d_ψ 决策 + 预算协商 → SG-MAS 存储`。每轮开始前 MCTS 的 f_θ/g_φ
+   副本从训练侧刷新；轮末规则引擎对合成棋局终局做**比目计分**并记入报告。
+
+## 已知简化 / 待办
+
+- 核心网络（f_θ/g_φ/d_ψ/路由）已做真实手写反传+SGD，loss 随轮次下降；
+  辅助模块（Titans/LoRA/规则专家/元控制器/认知校准）仍是占位 `step`。g_φ 的
+  64 维原型特征对胜率的区分度有限，其 loss 会收敛到一个**特征信息地板**
+  （非 bug，是特征表达上限）。
+- 学习率默认 0.1 是为小手写网络演示学习动力学调的；全尺寸 CNN+Swin 参考实现
+  会用 ~1e-3 + Adam。
+- `Mcts` 每轮从训练侧刷新 `f_θ/g_φ` 副本（原型做法）；正式版应共享同一份权重。
+- LFCS 为单线程结构演示，真实无锁并行是延后优化。
+- 硬件适配器的 cgroups/PSI 为模拟；按兼容优先级（本地 Linux → Windows → 其他）
+  落实真实系统调用。
+- 规则引擎已补全比目/计点、死子处理、位置超劫、提子计数；仍未实现的是**自动
+  死子判定**（需双方确认，原型由调用方传入死子列表，随机棋局默认 `&[]`）与
+  完整比目法争议处理（禁着/虚着等边界规则）。
+- PyTorch 训练侧（`stargo_env315t`）与本 Rust 原型是两条独立路径；权重导出格式
+  （如 safetensors）待约定后打通。
+
+## 下一阶段（Phase 2 计划）
+
+Phase 1（当前快照）已交付：全模块就位 + 真实数据管线 + 完整规则引擎（比目/计点/
+超劫）+ 核心网络真实手写反传学习。Phase 2 按价值优先级推进：
+
+1. **权重桥（PyTorch → Rust）**【最高优先，架构关键衔接点】
+   - Python 侧：用 `safetensors` 导出 f_θ/g_φ/d_ψ/路由/主干 的权重张量。
+   - Rust 侧：实现 safetensors 读取器，把导出的真实权重灌入对应模块（替换当前的
+     随机初始化桩），使 Rust 运行时能加载 Python 训练成果。
+   - 验收：Python 导出的权重在 Rust 侧前向输出与 PyTorch 一致（数值容差 < 1e-4）。
+2. **g_φ 特征增强**：把 `scoreDistr` argmax 桶、`globalTarget` 更多维度、`policy`
+   熵统计喂进 `extract_raw_feature`，突破当前 0.666 的特征信息地板。
+3. **MCTS 权重共享**：用 `Arc`/引用让搜索侧与训练侧共享同一份 f_θ/g_φ，去掉每轮
+   副本刷新。
+4. **死子自动判定**：给规则引擎加"无两眼且无法做活"的死子识别，替代手工传入。
+5. **LFCS 真实无锁并行**：用 `crossbeam`-风格公告板 + 线程池把单线程结构演示升级为
+   真并行（按兼容优先级，先本地 Linux 验证）。
+
+约定：权重导出格式定为 **safetensors**（跨语言、零拷贝、带 dtype/shape 元数据，
+契合"本地→Windows→其他"的跨平台目标）；具体 tensor 命名 schema 在任务 1 中定义。

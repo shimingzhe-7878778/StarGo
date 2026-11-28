@@ -1,0 +1,50 @@
+//! Cognitive calibrator — random exploration – frozen evaluation – supervised
+//! learning (paper §3.8, Algorithm 9).
+//!
+//! Novel positions (low routing coverage + high cross-branch value variance) are
+//! evaluated by the frozen `g_φ^frozen` and the live `g_φ` is pulled toward it
+//! with `L_calib = MSE(g_φ, g_φ^frozen)`.
+
+use crate::nn::scalar_mse;
+
+use super::StepTracker;
+
+#[derive(Debug, Clone)]
+pub struct CognitiveCalibrator {
+    /// Routing-coverage threshold (Algorithm 9, line 5).
+    pub coverage_threshold: f32,
+    /// Cross-branch variance threshold.
+    pub variance_threshold: f32,
+    tracker: StepTracker,
+}
+
+impl Default for CognitiveCalibrator {
+    fn default() -> Self {
+        CognitiveCalibrator {
+            coverage_threshold: 0.15,
+            variance_threshold: 0.8,
+            tracker: StepTracker::default(),
+        }
+    }
+}
+
+impl CognitiveCalibrator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Novelty test (Algorithm 9, lines 4-5).
+    pub fn is_novel(&self, coverage: f32, var_branches: f32) -> bool {
+        coverage < self.coverage_threshold && var_branches > self.variance_threshold
+    }
+
+    /// `L_calib`, zero for non-novel positions (Algorithm 9, line 8).
+    pub fn calibrate(&mut self, g_pred: f32, g_frozen: f32, is_novel: bool) -> f32 {
+        if is_novel {
+            self.tracker.tick();
+            scalar_mse(g_pred, g_frozen)
+        } else {
+            0.0
+        }
+    }
+}

@@ -1,0 +1,10 @@
+{
+  "rust": {
+    "command": "/home/shimingzhe/.cargo/bin/rust-analyzer",
+    "workspaceFolder": "engine",
+    "extensionToLanguage": {
+      ".rs": "rust"
+    },
+    "startupTimeout": 30000
+  }
+}

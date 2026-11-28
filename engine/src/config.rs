@@ -1,0 +1,96 @@
+//! Runtime configuration, parsed from command-line arguments.
+
+use std::fmt::Write as _;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Path to a daily `.tgz` self-play archive to train on.
+    pub archive: String,
+    /// How many `.npz` files to stream from the archive (0 = all; a small
+    /// number keeps prototype runs fast on the ~900 MB archives).
+    pub max_npz: usize,
+    /// Number of training rounds (Algorithm 11 epochs).
+    pub epochs: usize,
+    /// Learning rate for the core networks' hand-written SGD (f_θ, g_φ, d_ψ,
+    /// router). 0.1 suits the small prototype nets; the full-size CNN+Swin
+    /// reference implementation would use ~1e-3 with Adam.
+    pub learning_rate: f32,
+    /// Deterministic seed for the prototype PRNG (routing, MCTS, sampling).
+    pub seed: u64,
+    /// Number of self-play playouts simulated per sample during a round.
+    pub simulations: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            archive: "data/2026-01-01npzs.tgz".into(),
+            max_npz: 4,
+            epochs: 5,
+            learning_rate: 0.1,
+            seed: 42,
+            simulations: 32,
+        }
+    }
+}
+
+impl Config {
+    pub fn from_args<I: Iterator<Item = String>>(args: I) -> Self {
+        let mut c = Config::default();
+        let mut it = args.peekable();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--archive" | "-a" => {
+                    if let Some(v) = it.next() {
+                        c.archive = v;
+                    }
+                }
+                "--max-npz" | "-n" => {
+                    if let Some(v) = it.next() {
+                        c.max_npz = v.parse().unwrap_or(0);
+                    }
+                }
+                "--epochs" | "-e" => {
+                    if let Some(v) = it.next() {
+                        c.epochs = v.parse().unwrap_or(1);
+                    }
+                }
+                "--lr" => {
+                    if let Some(v) = it.next() {
+                        c.learning_rate = v.parse().unwrap_or(1e-3);
+                    }
+                }
+                "--seed" => {
+                    if let Some(v) = it.next() {
+                        c.seed = v.parse().unwrap_or(42);
+                    }
+                }
+                "--simulations" | "-s" => {
+                    if let Some(v) = it.next() {
+                        c.simulations = v.parse().unwrap_or(32);
+                    }
+                }
+                "--help" | "-h" => {
+                    print_help();
+                    std::process::exit(0);
+                }
+                other => log::warn!("config: ignoring unknown argument '{other}'"),
+            }
+        }
+        c
+    }
+
+    pub fn summary(&self) -> String {
+        let mut s = String::new();
+        let _ = write!(
+            s,
+            "archive={} max_npz={} epochs={} lr={:.1e} seed={} simulations={}",
+            self.archive, self.max_npz, self.epochs, self.learning_rate, self.seed, self.simulations
+        );
+        s
+    }
+}
+
+fn print_help() {
+    println!("stargo — STARGO training-program prototype\n\nUsage:\n  stargo [OPTIONS]\n\nOptions:\n  -a, --archive <PATH>      daily .tgz self-play archive (default: data/2026-01-01npzs.tgz)\n  -n, --max-npz <N>         number of .npz to stream, 0=all (default: 4)\n  -e, --epochs <N>          training rounds (default: 5)\n      --lr <F>              learning rate for core-net SGD (default: 0.1)\n      --seed <N>            PRNG seed (default: 42)\n  -s, --simulations <N>     self-play playouts per sample (default: 32)\n  -h, --help                show this help\n");
+}

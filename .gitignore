@@ -1,0 +1,34 @@
+# 构建产物
+build/
+*.o
+*.so
+*.a
+stargo
+engine/target/
+
+# IDE配置
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# 编译数据库
+compile_commands.json
+
+# 数据归档（外接存储约 157GB，不入库；目录结构保留在磁盘即可）
+# 前导 / 锚定到仓库根，避免误伤 engine/src/data/ 等子目录
+/data/
+
+# 检查点（不入库）
+/checkpoints/
+/train/
+
+# 训练日志与 TensorBoard events
+/logs/
+*.log
+
+# 临时文件
+*.tmp
+.DS_Store
+Thumbs.db

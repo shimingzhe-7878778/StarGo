@@ -1,0 +1,386 @@
+//! The training engine: assembles every module and drives the two data flows.
+//!
+//! * **Training path** (`train_on_sample`) — real npz features → backbone →
+//!   Titans → LoRA → routing → {f_θ, g_φ, d_ψ, rule experts}, each computing a
+//!   real loss against the sample's targets. The core networks (f_θ, g_φ, d_ψ,
+//!   router) apply **real hand-written SGD**; auxiliary modules take placeholder
+//!   steps.
+//! * **Inference path** (`inference_pass`) — a live rule-engine position →
+//!   features → routing/LFCS activation → MCTS (f_θ selection + g_φ look-ahead)
+//!   → rule-expert compliance gate → fusion → d_ψ decision + budget negotiation
+//!   → SG-MAS store. This is where the search-side modules actually interact.
+
+use crate::config::Config;
+use crate::data::sample::Sample;
+use crate::go::board::Board;
+use crate::go::game::RandomGame;
+use crate::go::rule_engine::RuleEngine;
+use crate::go::scoring::{score, winner, DEFAULT_KOMI, ScoringRule};
+use crate::go::zobrist::Zobrist;
+use crate::memory::sg_mas::{SgEntry, SgMas};
+use crate::modules::lookahead::board_to_feature;
+use crate::modules::{
+    CognitiveCalibrator, Decision, DriftMonitor, FederatedRouter, FrozenBackbone, Fusion,
+    HardwareAdapter, LoraBranches, Lookahead, MetaController, RuleExpertGate, SearchPolicy,
+    TitansMemory, Trainable,
+};
+use crate::rng::Rng;
+use crate::search::lfcs::LfcsScheduler;
+use crate::search::mcts::Mcts;
+use crate::types::{extract_raw_feature, normalize_policy, BranchResult, InferencePassStats, ModuleLosses, TreeSummary, FEATURE_DIM};
+use super::report::EpochStats;
+
+/// Alpha for the frozen/adapted feature combination (matches the training log).
+const FEATURE_ALPHA: f32 = 0.3;
+/// Number of LoRA branches (paper: five style branches).
+const N_BRANCHES: usize = 5;
+/// Number of rule experts in the compliance gate.
+const N_RULE_EXPERTS: usize = 4;
+/// Feedback vector dimension for the router (short-term winrate etc.).
+const FEEDBACK_DIM: usize = 8;
+
+pub struct TrainingEngine {
+    pub cfg: Config,
+    pub rng: Rng,
+
+    // neural modules
+    pub backbone: FrozenBackbone,
+    pub titans: TitansMemory,
+    pub lora: LoraBranches,
+    pub router: FederatedRouter,
+    pub f_theta: SearchPolicy,
+    pub g_phi: Lookahead,
+    pub d_psi: Decision,
+    pub rule_gate: RuleExpertGate,
+    pub fusion: Fusion,
+    pub meta: MetaController,
+    pub hw: HardwareAdapter,
+    pub drift: DriftMonitor,
+    pub cognition: CognitiveCalibrator,
+
+    // search / scheduling / memory
+    pub mcts: Mcts,
+    pub lfcs: LfcsScheduler,
+    pub sgmas: SgMas,
+
+    pub version: u64,
+}
+
+impl TrainingEngine {
+    pub fn new(cfg: Config) -> Self {
+        let mut rng = Rng::new(cfg.seed);
+
+        let backbone = FrozenBackbone::new(FEATURE_DIM, FEATURE_DIM, &mut rng);
+        let titans = TitansMemory::new(FEATURE_DIM, 64, &mut rng);
+        let lora = LoraBranches::new(N_BRANCHES, FEATURE_DIM, 8, &mut rng);
+        let router = FederatedRouter::new(FEATURE_DIM, FEEDBACK_DIM, N_BRANCHES, &mut rng);
+        let f_theta = SearchPolicy::new(FEATURE_DIM, &mut rng);
+        let g_phi = Lookahead::new(&mut rng);
+        let d_psi = Decision::new(4 + N_BRANCHES, &mut rng);
+        let rule_gate = RuleExpertGate::new(N_RULE_EXPERTS, FEATURE_DIM, &mut rng);
+        let fusion = Fusion::new();
+        let meta = MetaController::new(&mut rng, 1024);
+        let hw = HardwareAdapter::new();
+        let drift = DriftMonitor::new(8);
+        let cognition = CognitiveCalibrator::new();
+
+        // The MCTS shell carries its own search-side copies of f_θ / g_φ.
+        let mcts = Mcts::new(
+            f_theta.clone(),
+            g_phi.clone(),
+            RuleEngine,
+            Rng::new(cfg.seed ^ 0xBEEF),
+        );
+        let lfcs = LfcsScheduler::new(8);
+        let sgmas = SgMas::new(Zobrist::init(cfg.seed), 1);
+
+        TrainingEngine {
+            cfg,
+            rng,
+            backbone,
+            titans,
+            lora,
+            router,
+            f_theta,
+            g_phi,
+            d_psi,
+            rule_gate,
+            fusion,
+            meta,
+            hw,
+            drift,
+            cognition,
+            mcts,
+            lfcs,
+            sgmas,
+            version: 1,
+        }
+    }
+
+    /// Compose the final feature `F_final = α·F_bb + (1-α)·(F_adapt ⊙ F_Titans)`.
+    fn compose_final_feature(&mut self, raw: &[f32]) -> (Vec<f32>, f32) {
+        let f_bb = self.backbone.forward(raw);
+        let (f_tit, surprise) = self.titans.correct(&f_bb);
+        let f_adapt = self.lora.adapt(0, &f_bb);
+        let f_final: Vec<f32> = f_bb
+            .iter()
+            .zip(&f_tit)
+            .zip(&f_adapt)
+            .map(|((a, t), ad)| FEATURE_ALPHA * a + (1.0 - FEATURE_ALPHA) * ad * t)
+            .collect();
+        (f_final, surprise)
+    }
+
+    /// Build the router feedback vector (a proxy for short-term branch winrates).
+    fn feedback(&self, wr: f32) -> Vec<f32> {
+        let rates = self.lora.win_rates();
+        let mut fb = Vec::with_capacity(FEEDBACK_DIM);
+        fb.push(wr);
+        fb.extend(rates.iter().take(3).cloned());
+        fb.push(self.meta.net.forward(&[wr, 0.5, 0.5])[0]);
+        while fb.len() < FEEDBACK_DIM {
+            fb.push(0.0);
+        }
+        fb.truncate(FEEDBACK_DIM);
+        fb
+    }
+
+    /// Training path: one npz sample drives every trainable module and
+    /// accumulates its real loss into `losses`.
+    pub fn train_on_sample(&mut self, s: &Sample, losses: &mut ModuleLosses) {
+        let raw = extract_raw_feature(s);
+        let (f_final, surprise) = self.compose_final_feature(&raw);
+        losses.titans += surprise;
+
+        let wr = s
+            .global_target
+            .first()
+            .copied()
+            .unwrap_or(0.5)
+            .clamp(0.0, 1.0);
+        let fb = self.feedback(wr);
+        let w = self.router.route(&f_final, &fb);
+
+        // f_θ: KL against the normalised visit distribution (Pipeline 2).
+        let visit = normalize_policy(&s.policy_target);
+        losses.f_theta += self.f_theta.train_forward(&f_final, &visit);
+
+        // g_φ: hybrid supervision (Pipeline 3). Anchor is a rule-engine proxy.
+        let anchor = s.global_target.get(0).copied().unwrap_or(0.5) * 2.0 - 1.0;
+        losses.g_phi += self.g_phi.train_forward(&f_final, &s.value_target, anchor);
+
+        // d_ψ: supervised against a decision-flip proxy (Pipeline 4).
+        let branch_vals: Vec<f32> = w.iter().take(N_BRANCHES).map(|x| x * 2.0 - 1.0).collect();
+        let summary = TreeSummary {
+            branch_values: branch_vals,
+            uncertainty: 0.25,
+            lambda_sparse: 0.5,
+            simulations: self.cfg.simulations,
+        };
+        let flip = s.global_target.get(1).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
+        losses.d_psi += self.d_psi.train_forward(&summary, flip);
+
+        // rule experts: BCE against a legality label (Algorithm 3).
+        let legal_label = true;
+        losses.rule_expert += self
+            .rule_gate
+            .experts
+            .iter()
+            .map(|e| e.train_forward(&f_final, legal_label))
+            .sum::<f32>()
+            / self.rule_gate.count() as f32;
+
+        // routing: differentiable win-rate alignment (Algorithm 2, line 11; the
+        // paper's Spearman bid objective is non-differentiable, cross-entropy
+        // against the normalised win rates is its smooth prototype surrogate).
+        losses.routing += self.router.train_forward(&f_final, &fb, &self.lora.win_rates());
+
+        // meta-controller: physical-feedback proxy.
+        losses.meta += self
+            .meta
+            .net
+            .forward(&[wr, 0.5, 0.5])
+            .iter()
+            .map(|x| x.abs())
+            .sum::<f32>()
+            * 0.01;
+
+        // cognition: L_calib on (proxy) novel positions (Algorithm 9).
+        let g_pred = self.g_phi.value_head.forward(&f_final)[0].tanh();
+        let g_frozen = self.g_phi.frozen_value(&f_final);
+        let novel = self.cognition.is_novel(0.1, 0.9);
+        losses.cognition += self.cognition.calibrate(g_pred, g_frozen, novel);
+
+        // EI updates. The core networks (f_θ, g_φ, d_ψ, router) apply the
+        // gradients their `train_forward` accumulated — real SGD, scaled by the
+        // previous round's drift monitor. The rest keep placeholder steps.
+        let lr = self.cfg.learning_rate;
+        let ds = |i: usize| self.drift.lr_scale.get(i).copied().unwrap_or(1.0);
+        self.f_theta.step(lr * ds(0));
+        self.g_phi.step(lr * ds(1));
+        self.d_psi.step(lr * ds(2));
+        self.router.step(lr * ds(3));
+        self.titans.step(lr);
+        self.rule_gate.step(lr);
+        self.meta.step(lr);
+        for b in self.lora.branches.iter_mut() {
+            b.step(lr);
+        }
+    }
+
+    /// Inference path: exercise the search-side modules on one live position.
+    pub fn inference_pass(&mut self, board: &Board) -> InferencePassStats {
+        let f = board_to_feature(board);
+        let (f_final, _) = self.compose_final_feature(&f);
+        let wr = self.lora.win_rates().iter().sum::<f32>() / N_BRANCHES as f32;
+        let fb = self.feedback(wr);
+        let w = self.router.route(&f_final, &fb);
+        let header_scores = self.router.header_scores(&f_final);
+
+        // LFCS: activate modules by routing header, stage a pinned slot.
+        let activated = self.lfcs.activate(&header_scores, 0.1);
+        self.lfcs.pin_slot(0, w.clone());
+
+        // MCTS shell: f_θ selection + g_φ look-ahead per branch.
+        let (branches, summary, _visit) =
+            self.mcts.search(board, &f_final, self.lora.count(), self.cfg.simulations);
+
+        // Rule-expert compliance gate (one-vote veto) over the candidates.
+        let compliant = self.rule_gate.check(&f_final, &header_scores);
+        let results: Vec<BranchResult> =
+            branches.into_iter().map(|mut b| {
+                b.compliant = compliant;
+                b
+            }).collect();
+        let n_compliant = results.iter().filter(|b| b.compliant).count();
+
+        // LFCS: stage the fused summary into a second pinned slot.
+        self.lfcs.pin_slot(1, summary.to_vec());
+
+        // Fusion (weighted product + DFPN override).
+        let fused = self.fusion.fuse(&results, summary.lambda_sparse);
+
+        // Decision + proactive budget negotiation.
+        let (dec, budget) = self.d_psi.decide(&summary);
+        let hw = self.hw.state();
+        let resp = self.meta.process(&budget, &hw);
+
+        // SG-MAS: store this position's memory entry.
+        self.sgmas.store(
+            board,
+            SgEntry {
+                value: fused.p_win,
+                policy: results
+                    .first()
+                    .map(|b| b.policy.clone())
+                    .unwrap_or_default(),
+                q: vec![dec],
+                uncertainty: summary.uncertainty,
+                version: self.version,
+                meta: 0,
+            },
+        );
+
+        // Reflect the hardware/PSI feedback into the adapter + meta-controller.
+        self.hw.set_psi_level(if resp.approved { 0 } else { 1 });
+        let _ = activated.len();
+
+        InferencePassStats {
+            activated: self.lfcs.activated_count(),
+            compliant: n_compliant,
+            p_win: fused.p_win,
+            sgmas_entries: self.sgmas.len(),
+        }
+    }
+
+    /// One full Algorithm-11 round over a training batch + a synthetic game.
+    pub fn epoch(&mut self, samples: &[Sample], game: &RandomGame, epoch_idx: usize) -> EpochStats {
+        // Phase 1: re-extract routing headers at the start of the round.
+        self.router.reextract_headers(&mut self.rng);
+        self.drift.reset_scales();
+
+        // Phase 2: independent EI training on real data.
+        let mut acc = ModuleLosses::default();
+        for s in samples {
+            let mut l = ModuleLosses::default();
+            self.train_on_sample(s, &mut l);
+            acc.add(&l);
+        }
+        acc.scale(1.0 / samples.len().max(1) as f32);
+
+        // Phase 3/3.5/3.6: inference path over early game positions. The
+        // search-side f_θ/g_φ are refreshed from the just-trained networks so
+        // the inference path uses the current weights.
+        self.mcts.refresh(&self.f_theta, &self.g_phi);
+        let mut activated_total = 0usize;
+        for pos in game.positions.iter().take(8) {
+            let stats = self.inference_pass(pos);
+            activated_total += stats.activated;
+        }
+
+        // Rule engine scores the synthetic game's final position (Chinese area
+        // scoring, no agreed dead stones for a random pass-ended game).
+        let final_pos = game.positions.last().unwrap();
+        let game_score = score(final_pos, &[], ScoringRule::Area, DEFAULT_KOMI);
+        let game_winner = winner(final_pos, &[], ScoringRule::Area, DEFAULT_KOMI);
+
+        // Phase 4: distribution-drift monitor.
+        let module_outputs = vec![
+            vec![acc.f_theta],
+            vec![acc.g_phi],
+            vec![acc.d_psi],
+            vec![acc.routing],
+            vec![acc.rule_expert],
+            vec![acc.titans],
+            vec![acc.meta],
+            vec![acc.cognition],
+        ];
+        let lr_scale = self.drift.evaluate(&module_outputs).to_vec();
+        let _ = lr_scale; // (would scale each module's next-round lr)
+
+        // Phase 6: frozen-evaluator snapshot.
+        self.g_phi.snapshot_frozen();
+
+        // Phase 7: meta-controller online update.
+        self.meta.update(0.5);
+
+        let steps = self.f_theta.steps()
+            + self.g_phi.steps()
+            + self.d_psi.steps()
+            + self.router.steps()
+            + self.titans.steps()
+            + self.rule_gate.steps()
+            + self.meta.steps();
+
+        EpochStats {
+            epoch: epoch_idx,
+            samples: samples.len(),
+            losses: acc,
+            steps,
+            sgmas_entries: self.sgmas.len(),
+            activated: activated_total,
+            game_score: Some(game_score),
+            game_winner,
+        }
+    }
+
+    /// Total parameters across the trainable modules.
+    pub fn total_params(&self) -> usize {
+        self.backbone.param_count()
+            + self.titans.param_count()
+            + self.router.param_count()
+            + self.f_theta.param_count()
+            + self.g_phi.param_count()
+            + self.d_psi.param_count()
+            + self.rule_gate.param_count()
+            + self.meta.param_count()
+            + self.lora.branches.iter().map(|b| b.param_count()).sum::<usize>()
+    }
+
+    /// Count of distinct top-level module units in the engine.
+    pub fn module_count(&self) -> usize {
+        // backbone, titans, lora, router, f_θ, g_φ, d_ψ, rule_gate, fusion,
+        // meta, hw, drift, cognition, mcts, lfcs, sgmas
+        16
+    }
+}
