@@ -3,8 +3,13 @@ build/
 *.o
 *.so
 *.a
-stargo
+/stargo
 engine/target/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
 
 # IDE配置
 .vscode/
