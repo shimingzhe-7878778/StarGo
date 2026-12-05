@@ -2,23 +2,30 @@
 
 ## 项目概述
 
-本目录是 **STARGO**（模块化围棋 AI 系统）的**数据与训练工作目录**，不是代码仓库。
+本目录是 **STARGO**（模块化围棋 AI 系统）的工作目录（git 仓库，master 分支），包含 Rust 运行时原型、Python 训练侧、数据归档与日志。
 
-- 项目规格定义在同目录的 `论文.txt`（英文概念论文，约 1050 行）：*A Modular AI Game-Playing Architecture Based on Static Frozen Backbone and Multi-Process Isolation for Computer Go*。
-- 架构核心：静态冻结的 CNN + Swin Transformer 混合主干（约 25M 参数，训练日志显示 25,106,944）+ 可独立训练（Expert Iteration，监督式）的 MCTS 神经模块：搜索策略网络 f_θ、前瞻评估网络 g_φ（混合监督：冻结评估器 + 规则引擎锚点）、决策网络 d_ψ；另有 5 个 LoRA 风格分支、Titans 长期记忆、SG-MAS 局内情景记忆、规则专家合规门、元控制器与 LFCS 无锁并发调度。
-- 论文声明完整端到端实现将在录用后开源（MIT，见 `LICENSE`）。**当前仓库内尚无任何源代码**（git 仅一个空 Initial commit，全部文件未跟踪）。训练日志（`logs/train_*.log`）表明训练脚本曾在别处运行，编写/查找代码时注意代码可能位于本目录之外。
+- 项目规格定义在同目录的 `论文.txt`（英文概念论文，**776 行，2026-12-05 大幅修订**）：*A Modular AI Game-Playing Architecture Based on Static Frozen Backbone and Multi-Process Isolation for Computer Go*。
+- 架构核心：静态冻结的 CNN + Swin Transformer 混合主干（约 25M 参数，训练日志显示 25,106,944）+ 可独立训练（Expert Iteration，监督式）的 MCTS 神经模块：搜索策略网络 f_θ（**新版规格 §3.4：4 层 MLP、隐藏 256、输入 640 维 = F_final(512) ⊕ 搜索树状态向量(128)**）、前瞻评估网络 g_φ（混合监督：冻结评估器 + 规则引擎锚点）、决策网络 d_ψ；另有 5 个 LoRA 风格分支、Titans 长期记忆、规则专家合规门、元控制器与 LFCS 无锁并发调度。**SG-MAS 局内情景记忆章节已从新版论文移除**（原 §3.13）；`engine/src/memory/sg_mas.rs` 尚存，去留待定。
+- 源代码已在本仓库：`engine/`（Rust 运行时原型）+ `trainer/`（Python 训练侧，监督核心）。论文声明完整端到端实现将在录用后开源（MIT，见 `LICENSE`）。
 
 ## 目录结构
 
 ```
 stargo/
-├── 论文.txt              # 项目概念论文（架构规格，最重要参考）
+├── 论文.txt              # 项目概念论文（架构规格，最重要参考，2026-12-05 修订为 776 行）
 ├── requirements.txt      # torch==2.15.0, torchvision==0.29.2, torchaudio==2.11.1, numpy, sgfmill==1.1.1
 ├── .python-version       # 指向 venv: /home/shimingzhe/stargo_env315t/bin/python
 ├── LICENSE               # MIT, STARGO Contributors
-├── engine/               # Rust 训练程序原型（Cargo 工程，产物 `stargo`，见 engine/README.md）
+├── QWEN.md               # 本文件
+├── PROJECT_STATUS.md     # Phase 1 完成状态快照（2026-11-29）
+├── engine/               # Rust 运行时原型（Cargo 工程，产物 `stargo`，见 engine/README.md）
+├── trainer/              # Python 训练侧（监督核心，见 trainer/README.md）
+│   ├── stargo/           #   包：config / losses / trainer / data(tgz,katago,dataset) / models(swin,model)
+│   ├── train_stargo.py   #   训练 CLI（--smoke/--tiny/--mini、--lr-schedule、--resume…）
+│   ├── export_weights.py #   权重桥导出（三头 + 黄金向量 → safetensors）
+│   └── tests/            #   smoke_test.py / verify_full_model.py
 ├── data/                 # 每日自博弈数据归档（tgz），约 157GB，勿提交 git
-├── checkpoints/          # 训练检查点输出目录（当前为空，*.pt 被 gitignore）
+├── checkpoints/          # 训练检查点（*.pt / *.safetensors 被 gitignore；含 mini_run/best.pt）
 ├── train/
 │   └── frozen_backbone/  # 冻结主干检查点存放位置（当前为空）
 └── logs/                 # train_*.log 文本日志 + tb_*/ TensorBoard events
@@ -35,12 +42,13 @@ stargo/
 - Python **3.15.2 free-threading build（无 GIL）**，uv 托管（`uv python install 3.15t`）
 - torch **2.15.0+cu132**（PyPI 默认 wheel 捆绑 CUDA 13.2 栈：cudnn 9.26 / nccl 2.30 / cublas 13.4 + triton 3.9.0）、torchvision 0.29.2、torchaudio 2.11.1、numpy 2.5.5、sgfmill 1.1.1
 - GPU：NVIDIA GeForce RTX 5090 D v2（24GB，compute capability 12.0），CUDA 13.2 与驱动 615.71 兼容，已验证 matmul/Conv/Transformer 前向反向
+- ⚠️ **GPU 显存 ~23GB 被 llama-server 推理后端占用**（它是编码 Agent 自身的后端，**严禁 kill**）：空闲仅 ~0.7–1.4GB，完整/mini 模型目前都无法上 GPU 训练；训练用 `--device cpu`，GPU 训练需用户自行腾出显存后进行
 - ⚠️ **运行训练脚本必须加 `PYTHON_GIL=0`（或 `-Xgil=0`）**：triton 3.9.0 的 C 绑定未声明 free-threading 安全，默认导入时会把整个解释器的 GIL 重新启用，无 GIL 特性失效；且运行中途切换 GIL 状态会引发 cuDNN 报错。triton 目前只有 3.9.0，无更新的补丁可升级，此环境变量是必须的。
 - 旧 venv `/home/shimingzhe/stargo_env`（Python 3.12.14 + torch 2.13.0+cu130）暂保留作回退，确认新环境稳定后可删除。
 - **跨平台 wheel 覆盖（torch 2.15.0）**：cp315 与 cp315t 均有 manylinux x86_64 / aarch64、win_amd64、macosx arm64 wheel——同一套"3.15t + torch 2.15.0"组合可平移到 Windows 与 ARM 平台（Windows 侧无 GIL 构建同样可用）。
 
 - Rust 侧工程已建立为 **`engine/` Cargo 工程**（2026-11-22 起）：见下方"Rust 训练原型（engine/）"。按兼容优先级，目标平台顺序为 Linux x86_64 → Windows → 其他。
-- 关键衔接点：PyTorch 训练产出的权重（冻结主干 25M 参数及各可训练模块）需导出为 Rust 可加载的格式（如 safetensors 或自定义二进制），具体约定待定（TODO）。
+- 关键衔接点（权重桥）：**v0 已完成（2026-12-05，commit be22045）**——`trainer/export_weights.py` 手写 safetensors 编码器导出三头（policy/value/score，`Linear→ReLU→Linear` 与 Rust `Mlp` 一一对应）+ 黄金测试向量；`engine/src/weights.rs` 解析并重建，前向对齐实测 max|Δ|≈5e-7（容差 1e-4·(1+|ref|)）。tensor 命名 schema：`<head>.<module_index>.<weight|bias>`（PyTorch state_dict 名，`[out,in]` 行主序）+ `golden/*` + `__metadata__`。**CNN+Swin 主干桥延后**（Rust 侧尚无主干对应物）。
 
 ## Rust 训练原型（engine/）
 
@@ -49,7 +57,7 @@ stargo/
 - **真实**：数据管线（`.tgz→.npz→.npy` 解析 7 字段）；围棋规则引擎（合法着/落子/提子/自杀/一点劫/**位置超劫**/**比目·计点计分**/提子计数）；D4 规范化 Zobrist 哈希；f_θ/g_φ/d_ψ/路由 手写反传 + 真实 loss（KL/MSE/交叉熵）随轮次下降；手写反传经 f64 有限差分单测严格校验。
 - **简化/占位**：Titans/LoRA/规则专家/元控制器/认知校准的 `step` 只计数（论文中本就离线冻结或延后）；MCTS 空壳（f_θ 选择 + g_φ 规则引擎前瞻，每轮从训练侧刷新副本）；LFCS 单线程结构演示；DFPN 覆盖桩；硬件 cgroups/PSI 模拟。
 - **两条数据流**（Algorithm 11）：训练路径消费真实 npz 特征与标签；推理路径用规则引擎生成的合成棋局驱动 MCTS→规则专家门→融合→d_ψ→SG-MAS→LFCS，轮末规则引擎对终局比目计分入报告。
-- 运行：`cd engine && cargo run -- --archive ../data/2026-01-01npzs.tgz --max-npz 4`（默认 5 轮、lr 0.1）；测试：`cargo test --lib`（20 项全绿）。详见 `engine/README.md`。
+- 运行：`cd engine && cargo run -- --archive ../data/2026-01-01npzs.tgz --max-npz 4`（默认 5 轮、lr 0.1）；权重桥验证：`cargo run -- --verify-weights --weights ../checkpoints/stargo_heads.safetensors`（exit 0=通过）；测试：`cargo test --lib`（23 项全绿）。详见 `engine/README.md`。
 
 ## 数据格式（data/）
 
@@ -92,24 +100,38 @@ mkdir -p /tmp/npz_probe && tar -xzf data/2026-01-01npzs.tgz \
 /home/shimingzhe/stargo_env315t/bin/python -c "import numpy as np; d=np.load('/tmp/npz_probe/2026-01-01npzs/kata1-b28c512nbt-s12133626112-d5640204584/7EF8008BF98EAA0F837B453C347BD64A.npz'); [print(k, d[k].shape, d[k].dtype) for k in d.files]"
 ```
 
-## 训练（来自 logs/train_*.log 的配置）
+## 训练（trainer/ Python 训练侧）
 
-训练脚本尚不在本目录（TODO：确认代码位置后补充运行命令）。历史运行配置：
+监督核心训练程序在 `trainer/`（详见 `trainer/README.md`），消费 `data/` 真实归档（KataGo npz 解析 + 目标归一化）。模型配置三档：
 
-- 数据：`data_dir=data`，`max_files`（限制读取归档数，快速冒烟测试用，曾设为 2 → 49 样本），`val_fraction=0.1`，`val_interval=1`
-- 优化：`batch_size=64`，`num_workers=4`，`pin_memory=True`，`epochs`（曾设 2），`learning_rate=1e-3`，`weight_decay=1e-4`，`warmup_epochs=5`，`cosine_lr_decay=True`，`seed=42`
-- 模型：`feature_dim=512`，`alpha=0.3`，`device=cuda`
-- 输出：`checkpoint_dir=checkpoints`（`checkpoint_interval=5`），`log_dir=logs`（`log_interval=100`），`resume_from` 支持断点续训
-- 日志产物：`logs/train_YYYYMMDD_HHMMSS.log`（配置 + 进度）与 `logs/tb_YYYYMMDD_HHMMSS/`（TensorBoard events）
+- `--smoke` / `--tiny`：tiny 模型（871K 参数，管线验证用，CPU 秒级）
+- `--mini`：**论文尺度真实训练最简原型**——`ModelConfig.mini()`（cnn_base=88 + swin_dim=256 → 主干 25.40M ≈ 日志 25,106,944；feature_dim=512、Titans 隐藏 512、三头 531→512→362/1/842），总 27.64M
+- 不带标志：完整 150.5M 模型（超出论文尺度，留作参考实现）
+
+学习率调度：默认 `polynomial`（**论文 §4.1 新规格**：η_t = η_0/(1+t)，Robbins-Monro 收敛）；`--lr-schedule cosine` 回退旧日志基线（warmup+cosine）。优化器 AdamW（wd 1e-4），每 epoch 验证 + best.pt 检查点 + `--resume` 断点续训。
 
 ```bash
-# 查看训练曲线
-tensorboard --logdir logs
+cd trainer
+# 真实训练最简原型（mini + 真实数据；GPU 显存被占时用 cpu）
+PYTHON_GIL=0 /home/shimingzhe/stargo_env315t/bin/python train_stargo.py \
+  --mini --device cpu --data-dir ../data --max-files 2 --max-npz 8 \
+  --epochs 3 --batch-size 16 --lr 3e-3 --warmup-epochs 0 \
+  --checkpoint-dir ../checkpoints/mini_run
+
+# 导出已训练头 → safetensors（权重桥；不带 --checkpoint 则导出随机初始化头）
+PYTHON_GIL=0 /home/shimingzhe/stargo_env315t/bin/python export_weights.py \
+  --variant mini --checkpoint ../checkpoints/mini_run/best.pt \
+  --out ../checkpoints/stargo_heads_mini.safetensors
+
+# Rust 侧前向对齐验证（exit 0 = 通过）
+cd ../engine && cargo run -- --verify-weights --weights ../checkpoints/stargo_heads_mini.safetensors
 ```
+
+历史运行配置（logs/train_*.log，旧训练脚本在别处运行时的基线，供参考）：`batch_size=64`，`learning_rate=1e-3`，`weight_decay=1e-4`，`warmup_epochs=5`，`cosine_lr_decay=True`，`seed=42`，`feature_dim=512`，`alpha=0.3`，`device=cuda`；日志产物 `logs/train_*.log` + `logs/tb_*/`（`tensorboard --logdir logs` 查看）。
 
 ## 约定与注意事项
 
 1. **不要把 data/、checkpoints/*.pt、日志提交 git**（`.gitignore` 已排除 `data/sgf/*.sgf`、`data/training/*.pt`、`checkpoints/*.pt`、`*.log`）。gitignore 中还预留了构建产物（`build/`、`*.o/*.so`、`stargo` 可执行文件——按技术栈决策，`stargo` 应为 Rust 推理引擎产物）与 `data/sgf/*.sgf`（职业棋谱，论文中用于 5 风格聚类预训练）。
 2. **数据盘是外接存储（/run/media/...）**：157GB、每日归档 879MB，全量遍历或全量解压非常耗时且占用磁盘；优先用 `tar -tzf` 列表 + 单文件解压做探查。
-3. 日志与论文中的模块命名（f_θ/g_φ/d_ψ、Titans、SG-MAS、LFCS、规则专家、元控制器）以 `论文.txt` 为权威定义；涉及论文概念时先读对应章节（架构 3.x、训练管线 4.x、SG-MAS 3.13、算法伪码第 6 章）。
+3. 日志与论文中的模块命名（f_θ/g_φ/d_ψ、Titans、LFCS、规则专家、元控制器）以 `论文.txt` 为权威定义；涉及论文概念时先读对应章节（架构 3.x、训练管线 4.x、算法伪码第 5 章）。**注意：SG-MAS 已在 2026-12-05 论文修订中移除**（原 §3.13）；`engine/src/memory/sg_mas.rs`、`QWEN.md` 旧版描述与 `PROJECT_STATUS.md` 中的 SG-MAS 引用待清理决策。
 4. 论文是概念性框架，数值阈值与具体超参"留待开源参考实现"——本目录的日志配置是当前实际使用的训练参数基线。
