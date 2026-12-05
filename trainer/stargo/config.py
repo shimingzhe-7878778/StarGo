@@ -43,6 +43,9 @@ class TrainConfig:
     weight_decay: float = 1e-4
     warmup_epochs: int = 5
     cosine_lr_decay: bool = True
+    # "polynomial" = paper §4.1 convergence schedule eta_t = eta_0 / (1 + t)
+    # (Robbins-Monro); "cosine" = legacy training-log baseline (warmup + cosine).
+    lr_schedule: str = "polynomial"
     seed: int = 42
 
     # Hardware

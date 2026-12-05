@@ -47,6 +47,7 @@ trainer/
 │   ├── losses.py         # KL / MSE / 交叉熵 + 加权总损失
 │   └── trainer.py        # 训练循环（cosine+warmup、验证、检查点）
 ├── train_stargo.py       # CLI 入口
+├── export_weights.py     # 权重桥导出（三头 + 黄金向量 → safetensors）
 └── tests/
     └── smoke_test.py     # 冒烟测试（数据解析 → 前向 → 反传 → loss 下降）
 ```
@@ -89,11 +90,23 @@ PYTHON_GIL=0 python train_stargo.py --resume checkpoints/best.pt
    `.npz`。全量遍历很慢，冒烟测试用 `--max-files 2 --max-npz 4`。
 4. **检查点**：输出到 `checkpoints/`（已 gitignore）。
 
-## 与 Rust 运行时的关系
+## 与 Rust 运行时的关系（权重桥 v0 ✅）
 
 本 Python 训练侧产出权重；Rust 运行时（`engine/`）加载这些权重做推理/搜索/
-调度。权重导出格式（safetensors）与加载器在 Phase 2 实现（见 `engine/README.md`
-的 Phase 2 计划）。
+调度。**权重桥 v0 已打通**：`export_weights.py` 把三个监督头
+（`policy_head`/`value_head`/`score_head`）+ 确定性黄金测试向量导出为
+safetensors（手写编码器，零新依赖），Rust 侧 `engine/src/weights.rs` 解析并
+重建为 `Mlp`，前向输出与 PyTorch 对齐（实测 max|Δ| ≈ 5e-7，容差 1e-4）。
+
+```bash
+# 导出（完整 150.5M 配置的三头，~5.75MB；--smoke 用 tiny 配置）
+cd trainer && PYTHON_GIL=0 python export_weights.py
+# Rust 侧验证（exit 0 = 通过）
+cd engine && cargo run -- --verify-weights --weights ../checkpoints/stargo_heads.safetensors
+```
+
+CNN+Swin 主干的导出/加载待 Rust 侧主干落地后实现（见 `engine/README.md`
+Phase 2 任务 1 的边界说明）。
 
 ## MIT 许可
 

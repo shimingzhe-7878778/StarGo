@@ -38,7 +38,14 @@ from .models import STARGO, ModelConfig
 
 
 def get_lr(epoch: int, cfg: TrainConfig) -> float:
-    """Cosine schedule with linear warmup (paper §4.5)."""
+    """LR schedule.
+
+    - "polynomial" (paper §4.1): eta_t = eta_0 / (1 + t), the Robbins-Monro
+      decay adopted for stable long-term convergence.
+    - "cosine": linear warmup + cosine decay (legacy training-log baseline).
+    """
+    if cfg.lr_schedule == "polynomial":
+        return cfg.learning_rate / (1 + epoch)
     if epoch < cfg.warmup_epochs:
         return cfg.learning_rate * (epoch + 1) / cfg.warmup_epochs
     if not cfg.cosine_lr_decay:
@@ -87,7 +94,12 @@ def train_epoch(
             totals[k] += breakdown[k]
         count += 1
         if cfg.log_interval > 0 and (batch_idx + 1) % cfg.log_interval == 0:
-            print(f"  epoch {epoch} batch {batch_idx + 1}/{len(loader)}: "
+            # IterableDataset-backed loaders raise TypeError from len().
+            try:
+                total = len(loader)
+            except TypeError:
+                total = "?"
+            print(f"  epoch {epoch} batch {batch_idx + 1}/{total}: "
                   f"loss={loss.item():.4f}")
 
     return {k: v / max(1, count) for k, v in totals.items()}
@@ -144,7 +156,11 @@ def save_checkpoint(
     )
 
 
-def train(cfg: TrainConfig, resume_from: Optional[str] = None) -> dict[str, float]:
+def train(
+    cfg: TrainConfig,
+    resume_from: Optional[str] = None,
+    model_cfg: Optional[ModelConfig] = None,
+) -> dict[str, float]:
     """Full training run. Returns final validation loss breakdown."""
     device = cfg.device if torch.cuda.is_available() or cfg.device == "cpu" else "cpu"
     print(f"device: {device}")
@@ -171,7 +187,7 @@ def train(cfg: TrainConfig, resume_from: Optional[str] = None) -> dict[str, floa
     )
 
     # Model
-    model = STARGO(ModelConfig()).to(device)
+    model = STARGO(model_cfg if model_cfg is not None else ModelConfig()).to(device)
     print(f"model params: {sum(p.numel() for p in model.parameters()):,}")
 
     optimizer = torch.optim.AdamW(

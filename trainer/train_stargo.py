@@ -44,6 +44,7 @@ from pathlib import Path
 import torch
 
 from stargo.config import TrainConfig
+from stargo.models import ModelConfig
 from stargo.trainer import train
 
 
@@ -67,11 +68,34 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--log-interval", type=int, default=100)
     p.add_argument("--resume", type=str, default=None, help="断点续训的检查点路径")
     p.add_argument("--smoke", action="store_true", help="冒烟测试（tiny 模型，CPU）")
+    p.add_argument(
+        "--tiny",
+        action="store_true",
+        help="用 tiny 模型（ModelConfig.smoke）跑真实训练配置（CPU 可承受）",
+    )
+    p.add_argument(
+        "--mini",
+        action="store_true",
+        help="论文尺度 ~25M 主干（ModelConfig.mini：cnn_base=88 + swin_dim=256）的真实训练最简原型",
+    )
+    p.add_argument(
+        "--lr-schedule",
+        choices=["polynomial", "cosine"],
+        default="polynomial",
+        help="polynomial = 论文 §4.1 的 eta_0/(1+t)（默认）；cosine = 旧训练日志基线（warmup+cosine）",
+    )
     return p.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+
+    if args.smoke or args.tiny:
+        model_cfg = ModelConfig.smoke()
+    elif args.mini:
+        model_cfg = ModelConfig.mini()
+    else:
+        model_cfg = None
 
     if args.smoke:
         cfg = TrainConfig.smoke()
@@ -89,6 +113,7 @@ def main() -> int:
             weight_decay=args.weight_decay,
             warmup_epochs=args.warmup_epochs,
             cosine_lr_decay=not args.no_cosine,
+            lr_schedule=args.lr_schedule,
             seed=args.seed,
             device=args.device,
             num_workers=args.num_workers,
@@ -99,7 +124,7 @@ def main() -> int:
 
     print(f"配置: {cfg}")
     try:
-        val_losses = train(cfg, resume_from=args.resume)
+        val_losses = train(cfg, resume_from=args.resume, model_cfg=model_cfg)
         print(f"\n最终验证损失: {val_losses}")
         return 0
     except Exception as e:

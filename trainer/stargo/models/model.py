@@ -90,6 +90,19 @@ class ModelConfig:
             titans_hidden=64,
         )
 
+    @classmethod
+    def mini(cls) -> "ModelConfig":
+        """Paper-scale backbone (~25M params): the minimal *real* training config.
+
+        Paper §3.2: ResNet18 CNN + 4-layer 8-head Swin, feature_dim 512,
+        Titans hidden 512 (~800K). The training logs report a frozen backbone
+        of 25,106,944 params; measured for this config: backbone 25.40M,
+        total 27.63M. Unlike ``smoke()`` (a pipeline stub), every dimension
+        here follows the paper, so trained heads are weight-bridge compatible
+        with the Rust runtime (trunk 531 -> 512 -> 362/1/842).
+        """
+        return cls(cnn_base_channels=88, swin_dim=256)
+
 
 class ResNet18Branch(nn.Module):
     """ResNet18-style feature branch (4 residual stages, no classification head).
