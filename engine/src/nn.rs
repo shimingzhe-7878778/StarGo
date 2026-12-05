@@ -49,6 +49,12 @@ impl Linear {
     pub fn param_count(&self) -> usize {
         self.w.len() + self.b.len()
     }
+
+    /// Build from existing row-major `[out_dim][in_dim]` weights, e.g. loaded
+    /// from a PyTorch checkpoint via the weight bridge.
+    pub fn from_weights(in_dim: usize, out_dim: usize, w: Vec<f32>, b: Vec<f32>) -> Self {
+        Linear { in_dim, out_dim, w, b }
+    }
 }
 
 /// A small MLP: ReLU between hidden layers, linear output.
@@ -75,6 +81,18 @@ impl Mlp {
             acts: Vec::new(),
             grad_w: vec![vec![0.0; 0]; n],
             grad_b: vec![vec![0.0; 0]; n],
+        }
+    }
+
+    /// Build from pre-built layers (checkpoint-loaded weights). The gradient
+    /// caches are initialised lazily by [`Mlp::forward_train`].
+    pub fn from_layers(layers: Vec<Linear>) -> Self {
+        let n = layers.len();
+        Mlp {
+            layers,
+            acts: Vec::new(),
+            grad_w: vec![Vec::new(); n],
+            grad_b: vec![Vec::new(); n],
         }
     }
 

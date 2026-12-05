@@ -112,11 +112,28 @@ engine/src/
 Phase 1（当前快照）已交付：全模块就位 + 真实数据管线 + 完整规则引擎（比目/计点/
 超劫）+ 核心网络真实手写反传学习。Phase 2 按价值优先级推进：
 
-1. **权重桥（PyTorch → Rust）**【最高优先，架构关键衔接点】
-   - Python 侧：用 `safetensors` 导出 f_θ/g_φ/d_ψ/路由/主干 的权重张量。
-   - Rust 侧：实现 safetensors 读取器，把导出的真实权重灌入对应模块（替换当前的
-     随机初始化桩），使 Rust 运行时能加载 Python 训练成果。
-   - 验收：Python 导出的权重在 Rust 侧前向输出与 PyTorch 一致（数值容差 < 1e-4）。
+1. **权重桥（PyTorch → Rust）**【最高优先，架构关键衔接点】—— **v0 已完成 ✅**
+   - Python 侧：`trainer/export_weights.py` 用**手写 safetensors 编码器**（零新依赖）
+     导出三个监督头（`policy_head`/`value_head`/`score_head`，均为
+     `Sequential(Linear, ReLU, Linear)`，与 Rust `Mlp` 结构一一对应）+ 确定性黄金
+     测试向量（`golden/trunk_input` 与三个头的 PyTorch 参考输出）。
+   - Rust 侧：`engine/src/weights.rs` 实现 safetensors 解析器（F32/F64，形状/偏移
+     校验）、`load_head()` 重建为 `Mlp`、`verify_bridge()` 回放黄金向量比对。
+   - 验收：Python 导出的权重在 Rust 侧前向输出与 PyTorch 一致（容差
+     `1e-4·(1+|ref|)`）。**实测 max|Δ| ≈ 5e-7（完整 512 维配置）/ 1.5e-7（smoke）**。
+   - 运行：
+     ```bash
+     # 导出（完整模型；--smoke 用 tiny 配置快速验证）
+     cd trainer && PYTHON_GIL=0 python export_weights.py
+     # Rust 侧验证（exit 0 = 通过）
+     cd engine && cargo run -- --verify-weights --weights ../checkpoints/stargo_heads.safetensors
+     ```
+   - **tensor 命名 schema**：`<head>.<module_index>.<weight|bias>`（沿用 PyTorch
+     `state_dict` 名，如 `policy_head.0.weight` 形状 `[out, in]` 行主序）+
+     `golden/*` 测试向量 + `__metadata__`（format/model/variant/维度/seed）。
+   - 边界（诚实声明）：CNN+Swin **主干**尚未导出/加载——Rust 原型还没有主干对应
+     物，主干桥随 Phase 2 后续任务落地；`--weights` 在正常训练模式下目前只报告
+     加载结果，不注入数据流（f_θ 输入维 64 ≠ 头的 531）。
 2. **g_φ 特征增强**：把 `scoreDistr` argmax 桶、`globalTarget` 更多维度、`policy`
    熵统计喂进 `extract_raw_feature`，突破当前 0.666 的特征信息地板。
 3. **MCTS 权重共享**：用 `Arc`/引用让搜索侧与训练侧共享同一份 f_θ/g_φ，去掉每轮

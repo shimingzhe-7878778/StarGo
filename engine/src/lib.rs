@@ -17,3 +17,4 @@ pub mod rng;
 pub mod search;
 pub mod training;
 pub mod types;
+pub mod weights;

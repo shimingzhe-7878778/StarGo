@@ -5,10 +5,11 @@
 //! rule-engine game through the search/inference path), and prints a per-round
 //! loss report.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use stargo::config::Config;
 use stargo::data::dataset::Dataset;
 use stargo::training::run_training;
+use stargo::weights;
 
 fn main() -> Result<()> {
     env_logger::Builder::new()
@@ -18,6 +19,28 @@ fn main() -> Result<()> {
 
     let cfg = Config::from_args(std::env::args().skip(1));
     log::info!("config: {}", cfg.summary());
+
+    // Weight-bridge verification mode: load the exported heads, replay the
+    // golden trunk vector, compare against the Python reference outputs.
+    if cfg.verify_weights {
+        let path = cfg
+            .weights
+            .as_deref()
+            .context("--verify-weights requires --weights <path>")?;
+        println!("=== weight bridge verification ===\nfile: {path}\n");
+        let ok = weights::verify_bridge(path)?;
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+
+    // Normal training path: report (but don't yet inject) loaded weights —
+    // head injection into the live dataflow awaits the Rust-side backbone.
+    if let Some(p) = &cfg.weights {
+        let w = weights::Weights::load(p)?;
+        log::info!(
+            "weights: loaded {} tensors from {p} (head injection pending the backbone bridge)",
+            w.tensors.len()
+        );
+    }
 
     // Show that the real data pipeline is functional before training.
     let samples = Dataset::new(cfg.clone()).load_batch()?;
