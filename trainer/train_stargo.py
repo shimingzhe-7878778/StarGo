@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 STARGO Contributors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
+
+"""STARGO 监督核心训练入口。
+
+用法:
+    # 完整训练（GPU，所有归档，50 epoch）
+    PYTHON_GIL=0 python train_stargo.py --data-dir ../data --epochs 50
+
+    # 快速训练（限制归档数）
+    PYTHON_GIL=0 python train_stargo.py --data-dir ../data --max-files 4 --epochs 5
+
+    # 冒烟测试（CPU，tiny 模型）
+    PYTHON_GIL=0 python train_stargo.py --smoke
+
+    # 断点续训
+    PYTHON_GIL=0 python train_stargo.py --resume checkpoints/best.pt
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import torch
+
+from stargo.config import TrainConfig
+from stargo.trainer import train
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="STARGO 监督核心训练")
+    p.add_argument("--data-dir", type=str, default="data", help="数据目录（含 *.tgz）")
+    p.add_argument("--max-files", type=int, default=0, help="最大归档数（0=全部）")
+    p.add_argument("--max-npz", type=int, default=None, help="每归档最大 .npz 数（None=全部）")
+    p.add_argument("--val-fraction", type=float, default=0.1, help="验证集比例")
+    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--epochs", type=int, default=50)
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--weight-decay", type=float, default=1e-4)
+    p.add_argument("--warmup-epochs", type=int, default=5)
+    p.add_argument("--no-cosine", action="store_true", help="禁用 cosine 衰减")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--device", type=str, default="cuda", help="cuda 或 cpu")
+    p.add_argument("--num-workers", type=int, default=4)
+    p.add_argument("--checkpoint-dir", type=str, default="checkpoints")
+    p.add_argument("--checkpoint-interval", type=int, default=5)
+    p.add_argument("--log-interval", type=int, default=100)
+    p.add_argument("--resume", type=str, default=None, help="断点续训的检查点路径")
+    p.add_argument("--smoke", action="store_true", help="冒烟测试（tiny 模型，CPU）")
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+
+    if args.smoke:
+        cfg = TrainConfig.smoke()
+        cfg.data_dir = args.data_dir
+        print("[smoke] 使用 tiny 模型 + CPU 冒烟配置")
+    else:
+        cfg = TrainConfig(
+            data_dir=args.data_dir,
+            max_files=args.max_files,
+            max_npz=args.max_npz,
+            val_fraction=args.val_fraction,
+            batch_size=args.batch_size,
+            epochs=args.epochs,
+            learning_rate=args.lr,
+            weight_decay=args.weight_decay,
+            warmup_epochs=args.warmup_epochs,
+            cosine_lr_decay=not args.no_cosine,
+            seed=args.seed,
+            device=args.device,
+            num_workers=args.num_workers,
+            checkpoint_dir=args.checkpoint_dir,
+            checkpoint_interval=args.checkpoint_interval,
+            log_interval=args.log_interval,
+        )
+
+    print(f"配置: {cfg}")
+    try:
+        val_losses = train(cfg, resume_from=args.resume)
+        print(f"\n最终验证损失: {val_losses}")
+        return 0
+    except Exception as e:
+        print(f"训练失败: {e}", file=sys.stderr)
+        import traceback
+
+        traceback.print_exc()
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

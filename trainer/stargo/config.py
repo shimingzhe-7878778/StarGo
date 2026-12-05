@@ -1,0 +1,96 @@
+# Copyright (c) 2026 STARGO Contributors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
+
+"""Training configuration (paper §4.5 + training logs baseline)."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+
+@dataclass
+class TrainConfig:
+    # Data
+    data_dir: str = "data"
+    max_files: int = 0  # 0 = all archives; smoke tests use 2-4
+    max_npz: Optional[int] = None  # cap .npz per archive; None = all
+    val_fraction: float = 0.1
+
+    # Optimisation (paper §4.5)
+    batch_size: int = 64
+    epochs: int = 50
+    learning_rate: float = 1e-3
+    weight_decay: float = 1e-4
+    warmup_epochs: int = 5
+    cosine_lr_decay: bool = True
+    seed: int = 42
+
+    # Hardware
+    device: str = "cuda"
+    num_workers: int = 4
+    pin_memory: bool = True
+
+    # Output
+    checkpoint_dir: str = "checkpoints"
+    checkpoint_interval: int = 5  # save every N epochs
+    log_dir: str = "logs"
+    log_interval: int = 100  # log every N batches
+
+    # Loss weights
+    w_policy: float = 1.0
+    w_value: float = 1.0
+    w_score: float = 1.0
+
+    @classmethod
+    def from_args(cls, **kwargs) -> "TrainConfig":
+        """Build config from keyword arguments (for CLI parsing)."""
+        return cls(**kwargs)
+
+    @classmethod
+    def smoke(cls) -> "TrainConfig":
+        """Tiny CPU config for pipeline verification."""
+        return cls(
+            data_dir="data",
+            max_files=2,
+            max_npz=4,
+            batch_size=8,
+            epochs=2,
+            learning_rate=1e-2,
+            warmup_epochs=0,
+            cosine_lr_decay=False,
+            device="cpu",
+            num_workers=0,
+            checkpoint_interval=1,
+            log_interval=2,
+        )
+
+    def save(self, path: str | Path) -> None:
+        """Save config to JSON."""
+        with open(path, "w") as f:
+            json.dump(self.__dict__, f, indent=2)
+
+    @classmethod
+    def load(cls, path: str | Path) -> "TrainConfig":
+        """Load config from JSON."""
+        with open(path) as f:
+            return cls(**json.load(f))
