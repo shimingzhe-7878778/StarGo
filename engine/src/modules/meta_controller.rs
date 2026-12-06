@@ -2,8 +2,8 @@
 //!
 //! Manages the shared buffer pool and arbitrates budget requests against live
 //! hardware state, with PSI-driven pool shrinking and a circuit-breaker.
-//! The 4-layer / 256-hidden MLP is reduced to a small stub; the buffer-pool and
-//! arbitration logic is implemented for real.
+//! The decision network follows the paper §4.5 spec (4-layer MLP, hidden 256);
+//! the buffer-pool and arbitration logic is implemented for real.
 
 use crate::nn::Mlp;
 use crate::rng::Rng;
@@ -24,7 +24,9 @@ pub struct MetaController {
 impl MetaController {
     pub fn new(rng: &mut Rng, pool_size: usize) -> Self {
         MetaController {
-            net: Mlp::new(&[3, 256, 4], rng),
+            // §4.5: 4-layer MLP, hidden dimension 256 (input: the 3-dim
+            // physical-feedback state; output: 4 scheduling actions).
+            net: Mlp::new(&[3, 256, 256, 256, 4], rng),
             buffer_pool: pool_size,
             pool_delta_frac: 0.1,
             tracker: StepTracker::default(),

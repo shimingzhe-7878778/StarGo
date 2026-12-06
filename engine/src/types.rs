@@ -5,9 +5,19 @@
 
 use crate::data::sample::Sample;
 
-/// Dimension of the prototype feature vector (the full system uses a much larger
-/// CNN+Swin backbone; 64 keeps the linear stubs cheap while exercising the flow).
-pub const FEATURE_DIM: usize = 64;
+/// Dimension of the final feature `F_final` (paper §3.2/§3.4: 512). The
+/// prototype's raw sample features are far smaller and are zero-padded up to
+/// this width; the stub backbone honours the paper's I/O contract until the
+/// real CNN+Swin forward lands in Rust.
+pub const FEATURE_DIM: usize = 512;
+
+/// Dimension of the search-tree state vector concatenated with `F_final` into
+/// the f_θ input (paper §3.4: normalised encodings of node visit count N,
+/// average Q, parent visit count, depth, and child-Q variance).
+pub const TREE_STATE_DIM: usize = 128;
+
+/// f_θ input width: `F_final ⊕ tree state` (paper §3.4: 512 + 128 = 640).
+pub const F_THETA_INPUT_DIM: usize = FEATURE_DIM + TREE_STATE_DIM;
 
 /// Feature vector plus a weight-version tag (the `tau` in the routing design).
 /// The version tag is what makes cross-version gating possible.
@@ -242,27 +252,83 @@ pub fn extract_raw_feature(s: &Sample) -> Vec<f32> {
     top.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
     v.push(top.iter().take(3).sum::<f32>() / sd_sum.max(1.0));
 
-    // pad the remainder deterministically to reach FEATURE_DIM
-    v.push(0.0);
-    v.push(0.0);
-    v.push(0.0);
-    v.push(0.0);
-    v.push(0.0);
-    v.push(0.0);
-    v.push(0.0);
-    v.push(0.0);
-    v.push(0.0);
-    v.push(0.0);
-    v.push(0.0);
-    v.push(0.0);
-    v.push(0.0);
-    v.push(0.0);
-    v.push(0.0);
-    v.push(0.0);
-    v.push(0.0);
-    v.push(0.0);
-    v.push(0.0);
-
-    v.truncate(FEATURE_DIM);
+    // Zero-pad deterministically up to FEATURE_DIM (the paper's 512-dim
+    // F_final contract); the stub backbone maps this to the same width.
+    while v.len() < FEATURE_DIM {
+        v.push(0.0);
+    }
     v
+}
+
+/// Build the search-tree state vector (paper §3.4) that concatenates with
+/// `F_final` into the f_θ input: normalised encodings of the node visit count
+/// N, current average Q, parent visit count, current depth, and child-Q
+/// variance (stored as its std for an O(1) range), plus visit-distribution
+/// statistics (normalised entropy, top-1 share) when a visit vector is
+/// available. Remaining dimensions are zero-padded to [`TREE_STATE_DIM`].
+pub fn build_tree_state(
+    visits: &[f32],
+    mean_q: f32,
+    q_var: f32,
+    depth: usize,
+    n_visits: f32,
+    parent_visits: f32,
+) -> Vec<f32> {
+    let mut v = vec![0.0f32; TREE_STATE_DIM];
+    v[0] = (n_visits / 1024.0).min(1.0);
+    v[1] = mean_q.clamp(-1.0, 1.0);
+    v[2] = (parent_visits / 1024.0).min(1.0);
+    v[3] = (depth as f32 / 64.0).min(1.0);
+    v[4] = q_var.max(0.0).sqrt().min(1.0);
+    if !visits.is_empty() {
+        let total: f32 = visits.iter().sum();
+        if total > 0.0 {
+            let p: Vec<f32> = visits.iter().map(|&x| x / total).collect();
+            let entropy = -p
+                .iter()
+                .filter(|&&x| x > 0.0)
+                .map(|&x| x * x.ln())
+                .sum::<f32>();
+            v[5] = (entropy / (visits.len() as f32).ln()).clamp(0.0, 1.0);
+            v[6] = p.iter().cloned().fold(0.0f32, f32::max);
+            v[7] = (total / 1024.0).min(1.0);
+        }
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::sample::MOVES;
+
+    #[test]
+    fn tree_state_encodes_paper_fields() {
+        // Scalar fields (§3.4): N, mean Q, parent visits, depth, child-Q var.
+        let t = build_tree_state(&[], 0.5, 0.25, 8, 64.0, 32.0);
+        assert_eq!(t.len(), TREE_STATE_DIM);
+        assert!((t[0] - 64.0 / 1024.0).abs() < 1e-6);
+        assert!((t[1] - 0.5).abs() < 1e-6);
+        assert!((t[2] - 32.0 / 1024.0).abs() < 1e-6);
+        assert!((t[3] - 8.0 / 64.0).abs() < 1e-6);
+        assert!((t[4] - 0.5).abs() < 1e-6); // std of the variance
+        // Without visits the distribution stats stay 0 and the tail is padding.
+        assert!(t[5..].iter().all(|&x| x == 0.0));
+
+        // With a visit vector: entropy + top-1 share get encoded.
+        let mut visits = vec![0.0f32; MOVES];
+        visits[3] = 10.0;
+        visits[7] = 30.0;
+        let t2 = build_tree_state(&visits, 0.0, 0.0, 0, 40.0, 0.0);
+        assert!((t2[6] - 0.75).abs() < 1e-6); // top-1 share = 30/40
+        assert!(t2[5] > 0.0 && t2[5] <= 1.0); // normalised entropy in (0, 1]
+        assert!(t2.iter().all(|&x| (-1.0..=1.0).contains(&x)));
+    }
+
+    #[test]
+    fn paper_dimension_contract() {
+        assert_eq!(FEATURE_DIM, 512);
+        assert_eq!(TREE_STATE_DIM, 128);
+        assert_eq!(F_THETA_INPUT_DIM, 640);
+    }
 }

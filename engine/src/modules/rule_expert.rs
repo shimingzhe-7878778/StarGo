@@ -66,22 +66,63 @@ pub struct RuleExpertGate {
     pub experts: Vec<RuleExpert>,
     /// Activation threshold on the routing-header scores (paper: 0.3).
     pub threshold: f32,
+    /// Per-expert routing headers: `n_experts x feature_dim` (stub of the
+    /// L2+LSH extraction from each expert's first-layer weights). Per
+    /// §3.5.2.2 the rule experts gate on **their own** headers — not on the
+    /// style branches' scores — which also keeps the verdict indexing safe
+    /// when `n_experts != n_branches`.
+    pub headers: Vec<Vec<f32>>,
     tracker: StepTracker,
 }
 
 impl RuleExpertGate {
     pub fn new(n: usize, feature_dim: usize, rng: &mut Rng) -> Self {
         let experts = (0..n).map(|i| RuleExpert::new(i, feature_dim, rng)).collect();
+        let headers = (0..n)
+            .map(|_| {
+                (0..feature_dim)
+                    .map(|_| {
+                        if rng.range_usize(2) == 0 {
+                            1.0
+                        } else {
+                            -1.0
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
         RuleExpertGate {
             experts,
             threshold: 0.3,
+            headers,
             tracker: StepTracker::default(),
         }
     }
 
-    /// One-vote-veto compliance check (Algorithm 3, line 8). `scores` are the
-    /// routing-header activation scores, one per expert.
-    pub fn check(&self, f: &[f32], scores: &[f32]) -> bool {
+    /// Expert activation scores: batched dot of each expert's own routing
+    /// header with the board feature (§3.5.2.2).
+    pub fn header_scores(&self, f: &[f32]) -> Vec<f32> {
+        self.headers
+            .iter()
+            .map(|h| h.iter().zip(f.iter()).map(|(a, b)| a * b).sum())
+            .collect()
+    }
+
+    /// Re-extract routing headers at the start of a training round (Algorithm
+    /// 11 phase 1: all expert blocks, *including rule experts*).
+    pub fn reextract_headers(&mut self, rng: &mut Rng) {
+        for h in self.headers.iter_mut() {
+            for e in h.iter_mut() {
+                *e = if rng.range_usize(2) == 0 { 1.0 } else { -1.0 };
+            }
+        }
+    }
+
+    /// One-vote-veto compliance check (§3.5.2.2): activate the experts whose
+    /// own routing-header score exceeds the threshold, then AND their binary
+    /// verdicts — any single 0 rejects the candidate.
+    pub fn check(&self, f: &[f32]) -> bool {
+        let scores = self.header_scores(f);
         let activated = scores
             .iter()
             .enumerate()

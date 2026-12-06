@@ -39,7 +39,7 @@ engine/src/
 ├── config.rs            # 命令行配置
 ├── rng.rs               # SplitMix64 确定性 PRNG
 ├── nn.rs                # 小线性/MLP（含手写反传+SGD）+ softmax/KL/MSE/BCE/Spearman/cosine
-├── types.rs             # 模块间数据流类型 + extract_raw_feature（真实字段→64维特征）
+├── types.rs             # 模块间数据流类型 + extract_raw_feature（真实字段→512维 F_final 契约）+ build_tree_state（树状态向量 128 维）
 ├── go/                  # 围棋核心（真实）
 │   ├── board.rs         #   19×19 棋盘 / 361+提 着法空间 / 提子计数
 │   ├── rule_engine.rs   #   合法着、落子、提子、自杀、一点劫 + 位置超劫(PositionHistory)
@@ -54,15 +54,15 @@ engine/src/
 │   └── dataset.rs       #   按归档组装训练批
 ├── modules/             # 全部神经模块（接口真实 / 计算简化 / 更新占位）
 │   ├── backbone.rs      #   静态冻结混合主干（frozen，step 为空）
-│   ├── titans.rs        #   Titans 长期记忆（惊喜度 + 动量门控校正）
+│   ├── titans.rs        #   Titans 长期记忆（§3.2：3 层/隐藏 512 ≈788K，惊喜度 + 动量门控校正）
 │   ├── lora.rs          #   5 个 LoRA 风格分支 + 神经达尔文主义进化（占位）
 │   ├── routing.rs       #   联邦路由（离线基 + 在线适配 + 路由头）
-│   ├── search_policy.rs #   f_θ 搜索策略网络（KL 训练）
+│   ├── search_policy.rs #   f_θ 搜索策略网络（§3.4：4 层/隐藏 256/输入 640，KL 训练）
 │   ├── lookahead.rs     #   g_φ 前瞻网络（风格编码器 + 对手代理 + 规则引擎前瞻）
 │   ├── decision.rs      #   d_ψ 决策网络（+ 主动预算协商）
-│   ├── rule_expert.rs   #   规则专家合规门（一票否决，离线冻结）
+│   ├── rule_expert.rs   #   规则专家合规门（自有路由头 §3.5.2.2，一票否决，离线冻结）
 │   ├── fusion.rs        #   双层加权积融合 + DFPN 覆盖（DFPN 桩）
-│   ├── meta_controller.rs#  元控制器（缓冲池 + PSI 收缩 + 熔断）
+│   ├── meta_controller.rs#  元控制器（§4.5：4 层/隐藏 256；缓冲池 + PSI 收缩 + 熔断）
 │   ├── hardware.rs      #   硬件适配器（cgroups/PSI 抽象，模拟）
 │   ├── drift.rs         #   分布漂移监测（简化 Wasserstein + 学习率缩放）
 │   └── cognition.rs     #   认知校准（冻结评估器 + L_calib）
@@ -78,9 +78,10 @@ engine/src/
 ## 两条数据流（Algorithm 11）
 
 1. **训练路径** `train_on_sample`（真实 npz 数据）：
-   `特征(64) → backbone → Titans → LoRA → 组合 F_final → 路由权重`，然后
+   `特征(512) → backbone → Titans → LoRA → 组合 F_final → 路由权重`，然后
    f_θ/g_φ/d_ψ/路由 各自对样本标签算**真实 loss 并做真实 SGD 更新**
-   （f_θ 用 KL、g_φ 用混合 MSE、d_ψ 用 MSE、路由用交叉熵对齐分支胜率）；
+   （f_θ 用 KL、输入 = F_final(512) ⊕ 树状态向量(128)；g_φ 用混合 MSE、
+   d_ψ 用 MSE、路由用交叉熵对齐分支胜率）；
    规则专家/Titans/LoRA/元控制器 保留占位 `step`。
 2. **推理路径** `inference_pass`（合成规则引擎棋局的每个局面）：
    `局面 → 特征 → 路由 → LFCS 激活 → MCTS(f_θ 选择 + g_φ 前瞻) → 规则专家合规门
@@ -91,8 +92,14 @@ engine/src/
 
 - 核心网络（f_θ/g_φ/d_ψ/路由）已做真实手写反传+SGD，loss 随轮次下降；
   辅助模块（Titans/LoRA/规则专家/元控制器/认知校准）仍是占位 `step`。g_φ 的
-  64 维原型特征对胜率的区分度有限，其 loss 会收敛到一个**特征信息地板**
-  （非 bug，是特征表达上限）。
+  512 维原型特征（48 个真实字段零填充）对胜率的区分度有限，其 loss 会收敛到
+  一个**特征信息地板**（非 bug，是特征表达上限）。
+- **论文规格对齐（2026-12-06，跟进 776 行修订版）**：f_θ（§3.4：4 层 MLP/隐藏
+  256/输入 640 = F_final(512) ⊕ 树状态(128)）、Titans（§3.2：3 层/隐藏 512）、
+  元控制器（§4.5：4 层/隐藏 256）、规则专家自有路由头（§3.5.2.2）均已按规格
+  落实；引擎参数 114K→1.91M，27 项单测全绿。主干（CNN+Swin forward）**本体**
+  仍是 Linear 桩——只对齐全局 I/O 契约（512 维 F_final），本体待 Python 侧产出
+  预训练主干检查点后实现（`train/frozen_backbone/` 目前为空）。
 - 学习率默认 0.1 是为小手写网络演示学习动力学调的；全尺寸 CNN+Swin 参考实现
   会用 ~1e-3 + Adam。
 - `Mcts` 每轮从训练侧刷新 `f_θ/g_φ` 副本（原型做法）；正式版应共享同一份权重。
@@ -102,8 +109,9 @@ engine/src/
 - 规则引擎已补全比目/计点、死子处理、位置超劫、提子计数；仍未实现的是**自动
   死子判定**（需双方确认，原型由调用方传入死子列表，随机棋局默认 `&[]`）与
   完整比目法争议处理（禁着/虚着等边界规则）。
-- PyTorch 训练侧（`stargo_env315t`）与本 Rust 原型是两条独立路径；权重导出格式
-  （如 safetensors）待约定后打通。
+- PyTorch 训练侧（`stargo_env315t`）与本 Rust 原型是两条独立路径；权重桥已打通
+  （v0：safetensors 三头 + 黄金向量，见上方 Phase 2 任务①），主干桥待 Rust 侧
+  主干本体落地。
 
 ## 下一阶段（Phase 2 计划）
 

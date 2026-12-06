@@ -25,7 +25,7 @@ use crate::modules::{
 use crate::rng::Rng;
 use crate::search::lfcs::LfcsScheduler;
 use crate::search::mcts::Mcts;
-use crate::types::{extract_raw_feature, normalize_policy, BranchResult, InferencePassStats, ModuleLosses, TreeSummary, FEATURE_DIM};
+use crate::types::{build_tree_state, extract_raw_feature, normalize_policy, BranchResult, InferencePassStats, ModuleLosses, TreeSummary, FEATURE_DIM};
 use super::report::EpochStats;
 
 /// Alpha for the frozen/adapted feature combination (matches the training log).
@@ -68,10 +68,12 @@ impl TrainingEngine {
         let mut rng = Rng::new(cfg.seed);
 
         let backbone = FrozenBackbone::new(FEATURE_DIM, FEATURE_DIM, &mut rng);
-        let titans = TitansMemory::new(FEATURE_DIM, 64, &mut rng);
+        // Paper §3.2: Titans = 3-layer MLP, hidden 512 (~800K params).
+        let titans = TitansMemory::new(FEATURE_DIM, 512, &mut rng);
         let lora = LoraBranches::new(N_BRANCHES, FEATURE_DIM, 8, &mut rng);
         let router = FederatedRouter::new(FEATURE_DIM, FEEDBACK_DIM, N_BRANCHES, &mut rng);
-        let f_theta = SearchPolicy::new(FEATURE_DIM, &mut rng);
+        // Paper §3.4: f_θ = 4-layer MLP (hidden 256), input 640 = F_final ⊕ tree state.
+        let f_theta = SearchPolicy::new(&mut rng);
         let g_phi = Lookahead::new(&mut rng);
         let d_psi = Decision::new(4 + N_BRANCHES, &mut rng);
         let rule_gate = RuleExpertGate::new(N_RULE_EXPERTS, FEATURE_DIM, &mut rng);
@@ -157,8 +159,11 @@ impl TrainingEngine {
         let w = self.router.route(&f_final, &fb);
 
         // f_θ: KL against the normalised visit distribution (Pipeline 2).
+        // Tree state (§3.4): root-node encoding from the sample's search
+        // budget; per-node visit/Q statistics arrive with the full MCTS tree.
+        let tree = build_tree_state(&[], 0.0, 0.0, 0, self.cfg.simulations as f32, 0.0);
         let visit = normalize_policy(&s.policy_target);
-        losses.f_theta += self.f_theta.train_forward(&f_final, &visit);
+        losses.f_theta += self.f_theta.train_forward(&f_final, &tree, &visit);
 
         // g_φ: hybrid supervision (Pipeline 3). Anchor is a rule-engine proxy.
         let anchor = s.global_target.get(0).copied().unwrap_or(0.5) * 2.0 - 1.0;
@@ -223,8 +228,9 @@ impl TrainingEngine {
         }
     }
 
-    /// Inference path: exercise the search-side modules on one live position.
-    pub fn inference_pass(&mut self, board: &Board) -> InferencePassStats {
+    /// Inference path: exercise the search-side modules on one live position
+    /// at the given game `depth` (feeds the §3.4 tree-state encoding).
+    pub fn inference_pass(&mut self, board: &Board, depth: usize) -> InferencePassStats {
         let f = board_to_feature(board);
         let (f_final, _) = self.compose_final_feature(&f);
         let wr = self.lora.win_rates().iter().sum::<f32>() / N_BRANCHES as f32;
@@ -237,11 +243,18 @@ impl TrainingEngine {
         self.lfcs.pin_slot(0, w.clone());
 
         // MCTS shell: f_θ selection + g_φ look-ahead per branch.
-        let (branches, summary, _visit) =
-            self.mcts.search(board, &f_final, self.lora.count(), self.cfg.simulations);
+        let (branches, summary, _visit) = self.mcts.search(
+            board,
+            &f_final,
+            self.lora.count(),
+            self.cfg.simulations,
+            depth,
+        );
 
         // Rule-expert compliance gate (one-vote veto) over the candidates.
-        let compliant = self.rule_gate.check(&f_final, &header_scores);
+        // The gate activates on its own routing headers (§3.5.2.2), not the
+        // branches' — `header_scores` above feeds LFCS branch activation only.
+        let compliant = self.rule_gate.check(&f_final);
         let results: Vec<BranchResult> =
             branches.into_iter().map(|mut b| {
                 b.compliant = compliant;
@@ -273,8 +286,10 @@ impl TrainingEngine {
 
     /// One full Algorithm-11 round over a training batch + a synthetic game.
     pub fn epoch(&mut self, samples: &[Sample], game: &RandomGame, epoch_idx: usize) -> EpochStats {
-        // Phase 1: re-extract routing headers at the start of the round.
+        // Phase 1: re-extract routing headers at the start of the round
+        // (Algorithm 11: all expert blocks, including the rule experts).
         self.router.reextract_headers(&mut self.rng);
+        self.rule_gate.reextract_headers(&mut self.rng);
         self.drift.reset_scales();
 
         // Phase 2: independent EI training on real data.
@@ -291,8 +306,8 @@ impl TrainingEngine {
         // the inference path uses the current weights.
         self.mcts.refresh(&self.f_theta, &self.g_phi);
         let mut activated_total = 0usize;
-        for pos in game.positions.iter().take(8) {
-            let stats = self.inference_pass(pos);
+        for (depth, pos) in game.positions.iter().take(8).enumerate() {
+            let stats = self.inference_pass(pos, depth);
             activated_total += stats.activated;
         }
 

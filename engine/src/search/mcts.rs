@@ -14,7 +14,7 @@ use crate::modules::lookahead::Lookahead;
 use crate::modules::search_policy::SearchPolicy;
 use crate::nn::normalize;
 use crate::rng::Rng;
-use crate::types::{BranchResult, TreeSummary};
+use crate::types::{build_tree_state, BranchResult, TreeSummary};
 
 pub struct Mcts {
     pub f_theta: SearchPolicy,
@@ -59,17 +59,24 @@ impl Mcts {
         *legal.last().unwrap()
     }
 
-    /// Run the simplified search from `board` with feature vector `f`.
-    /// Returns (per-branch results, tree summary, root visit distribution).
+    /// Run the simplified search from `board` with feature vector `f` at the
+    /// given game `depth`. Returns (per-branch results, tree summary, root
+    /// visit distribution).
     pub fn search(
         &mut self,
         board: &Board,
         f: &[f32],
         n_branches: usize,
         sims: usize,
+        depth: usize,
     ) -> (Vec<BranchResult>, TreeSummary, Vec<f32>) {
         let legal = self.rules.legal_moves(board);
-        let policy = self.f_theta.forward(f);
+        // §3.4 tree-state encoding of this node. The shell evaluates one ply
+        // per position with no accumulated visits/Q statistics yet, so N is the
+        // planned simulation budget and the Q fields encode as 0; per-node
+        // statistics arrive with the full MCTS tree integration.
+        let tree = build_tree_state(&[], 0.0, 0.0, depth, sims as f32, 0.0);
+        let policy = self.f_theta.forward(f, &tree);
 
         if legal.is_empty() {
             let empty = TreeSummary {
