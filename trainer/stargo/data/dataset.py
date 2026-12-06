@@ -48,12 +48,14 @@ from .katago import (
     score_distribution,
     unpack_binary_planes,
     value_target_scalar,
+    win_loss_value,
 )
 
-# Expected field names (KataGo npzs + STARGO extensions).
+# Expected field names (KataGo npzs format — see cpp/dataio/trainingwrite.h).
 F_BINARY = "binaryInputNCHWPacked"
 F_GLOBAL = "globalInputNC"
 F_POLICY = "policyTargetsNCMove"
+F_GLOBAL_TARGETS = "globalTargetsNC"
 F_SCORE = "scoreDistrN"
 F_VALUE = "valueTargetsNCHW"
 
@@ -92,6 +94,7 @@ class StargoDataset(IterableDataset):
         policy = npz[F_POLICY] if F_POLICY in npz.files else None
         score = npz[F_SCORE] if F_SCORE in npz.files else None
         value = npz[F_VALUE] if F_VALUE in npz.files else None
+        global_targets = npz[F_GLOBAL_TARGETS] if F_GLOBAL_TARGETS in npz.files else None
 
         planes = unpack_binary_planes(binary)  # (N, P, 19, 19)
         n = planes.shape[0]
@@ -106,7 +109,12 @@ class StargoDataset(IterableDataset):
             }
             if policy is not None:
                 sample["policy_target"] = torch.from_numpy(np.ascontiguousarray(normalize_policy(policy[i]).astype(np.float32)))
-            if value is not None:
+            if global_targets is not None:
+                # KataGo primary scalar value target: win - loss from the
+                # perspective of the player to move (globalTargetsNC C0-C1).
+                sample["value_target"] = torch.tensor(win_loss_value(global_targets[i]), dtype=torch.float32)
+            elif value is not None:
+                # Fallback: valueTargetsNCHW C4 (final area/territory) board mean.
                 sample["value_target"] = torch.tensor(value_target_scalar(value[i]), dtype=torch.float32)
             if score is not None:
                 sample["score_target"] = torch.from_numpy(np.ascontiguousarray(score_distribution(score[i][: self.score_dim]).astype(np.float32)))

@@ -13,10 +13,20 @@ STARGO 以 MIT 许可开源（见 `LICENSE`，Copyright (c) 2026 STARGO Contribu
     （tar.gz 内嵌 `.npz`，字段含 `binaryInputNCHWPacked`、
     `policyTargetsNCMove`、`globalTargetsNC` 等，另有 STARGO 自定义扩展
     `valueTargetsNCHW`、`qValueTargetsNCMove`、842 维 `scoreDistrN`）。
-  - `trainer/stargo/data/katago.py` 的平面解包逻辑参照 KataGo 的
-    `unpackBinaryBoardFromBytes`（小端位打包，22 平面 × 46 字节 → 19×19）。
+  - `trainer/stargo/data/katago.py` 的平面解包、目标归一化参照 KataGo 的
+    格式定义与官方加载器（见下"逐行对照"）。
   - `trainer/stargo/data/tgz.py` / `dataset.py` 的归档布局与流式读取参照
     KataGo `npzs` 格式。
+  - **逐行对照（2026-12-06，git 浅克隆 KataGo master 核实）**：
+    `cpp/dataio/trainingwrite.h`（权威字段/通道文档）、
+    `cpp/dataio/trainingwrite.cpp`（`packBits`：字节内大端位序打包）、
+    `python/katago/train/data_processing_pytorch.py`（官方
+    `np.unpackbits(packed, axis=2)` 默认大端位序加载器 `read_npz_training_data`）、
+    `python/add_kata_selfplay_meta_to_npzs.py`（标准键集）。对照中发现并修正了
+    STARGO 加载器的位序（little→big）与 policyTargetsNCMove 双通道语义
+    （C0=当前回合 / C1=下一回合，非两玩家均值）两处 bug；
+    `trainer/tests/test_katago_loader.py` 以 KataGo `packBits` 的移植为
+    ground truth 做往返一致性验证。
   - 以上实现均为 STARGO 按公开格式规范独立编写，未逐字拷贝 KataGo 源码；
     相关文件头部均已附 KataGo 版权与许可声明。
 - **论文引用**: `论文.txt` 参考文献 [12]（D. J. Wu, "KataGo Go engine,"

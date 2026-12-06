@@ -24,11 +24,12 @@
 
 ### 1. 数据管线（KataGo 兼容）
 - **流式读取**：`data/tgz.py` 从 `.tgz` 归档流式读取 `.npz` 成员（支持 `max_npz` 限制）
-- **KataGo 解包**：`data/katago.py` 实现 22×46 字节 → 22×19×19 平面的位解包（`np.unpackbits` little-endian）
-- **目标归一化**：
-  - 策略：`(2, 362)` 访问计数 → `(362,)` 概率分布（两行平均后归一化）
-  - 价值：`(5, 19, 19)` int8 → 标量（均值/120，clamp 到 [-1, 1]）
-  - Score：`(842,)` int8 → 概率分布
+- **KataGo 解包**：`data/katago.py` 实现 22×46 字节 → 22×19×19 平面的位解包（`np.unpackbits` **大端位序**——KataGo `packBits` 字节内 MSB first，与 numpy 默认 bitorder 一致；2026-12-06 对照 KataGo master 修正，原 little-endian 为 bug）
+- **目标归一化**（语义对照 KataGo `cpp/dataio/trainingwrite.h`，2026-12-06 修正）：
+  - 策略：`(2, 362)` 访问计数 → `(362,)` 概率分布（**取 C0 = 当前回合通道**；旧版"两行平均"有误——C1 是下一回合目标，非两玩家）
+  - 价值：优先 `globalTargetsNC` **C0−C1（胜−负，执子方视角）**；缺失时回退 `valueTargetsNCHW` **C4（终局目数 [-120,120]）均值/120**（旧版"5 通道混合均值"有误）
+  - Score：`(842,)` int8 百分比 → 概率分布（KataGo 原生字段：2×361+2×60 桶，峰桶=100）
+- **对照测试**：`tests/test_katago_loader.py`（以 KataGo `packBits` 移植为 ground truth 往返验证 + 各目标语义断言）
 - **IterableDataset**：`data/dataset.py` 按日归档切分 train/val（`val_fraction`），支持 DataLoader 多 worker 分片
 
 ### 2. 模型架构（论文 §3.2）

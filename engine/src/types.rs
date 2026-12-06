@@ -175,14 +175,18 @@ pub struct InferencePassStats {
     pub p_win: f32,
 }
 
-/// Normalise a `(2, 362)` int16 policy target into a 362-dim visit
+/// Normalise a `(2, 362)` int16 policy-target row into a 362-dim visit
 /// distribution (the EI label shape `f_θ` trains on).
+///
+/// KataGo semantics (`cpp/dataio/trainingwrite.h`): C0 = policy target for
+/// the current turn, C1 = for the next turn — the head trains on C0 only
+/// (the previous implementation summed both rows, mixing the two targets).
 pub fn normalize_policy(policy_target: &[i16]) -> Vec<f32> {
     use crate::nn::normalize;
     use crate::data::sample::MOVES;
     let mut v = vec![0.0f32; MOVES];
-    for (i, &x) in policy_target.iter().enumerate() {
-        v[i % MOVES] += x.max(0) as f32;
+    for (i, &x) in policy_target.iter().take(MOVES).enumerate() {
+        v[i] = x.max(0) as f32;
     }
     normalize(&v)
 }
@@ -196,7 +200,11 @@ pub fn extract_raw_feature(s: &Sample) -> Vec<f32> {
     let g = &s.global_input;
     v.extend(g.iter().take(19).cloned());
 
-    // 2) per-plane activity (22 planes x 46 packed bytes) -> plane sums in [0, 1].
+    // 2) Per-plane activity proxy: sum of the packed bytes (bit-order
+    // independent). KataGo packs the planes big-endian within each byte
+    // (`packBits`, cpp/dataio/trainingwrite.cpp: point i -> bit 7 - i%8);
+    // true bit-level unpacking arrives with the real Rust backbone, which
+    // will consume the planes spatially.
     for plane in 0..22 {
         let bytes = &s.binary_input[plane * 46..(plane + 1) * 46];
         let sum: u32 = bytes.iter().map(|&b| b as u32).sum();
@@ -330,5 +338,24 @@ mod tests {
         assert_eq!(FEATURE_DIM, 512);
         assert_eq!(TREE_STATE_DIM, 128);
         assert_eq!(F_THETA_INPUT_DIM, 640);
+    }
+
+    #[test]
+    fn normalize_policy_uses_current_turn_channel() {
+        // KataGo policyTargetsNCMove (trainingwrite.h): C0 = this turn,
+        // C1 = next turn. The f_θ EI label must come from C0 only.
+        let mut row = vec![0i16; 2 * MOVES];
+        row[10] = 8; // C0 peaked at move 10
+        row[MOVES + 20] = 99; // C1 peaked at move 20
+        let p = normalize_policy(&row);
+        assert_eq!(p.len(), MOVES);
+        let argmax = p
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(argmax, 10, "must train on C0 (this turn), not C1");
+        assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-5);
     }
 }

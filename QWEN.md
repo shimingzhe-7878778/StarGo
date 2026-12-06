@@ -73,19 +73,19 @@ stargo/
 └── kata1-b28c512nbt-s12163512064-d5648012427/   # 每天约 2 个会话目录，合计约 37000 个 .npz
 ```
 
-**每个 .npz 含 N 条样本**（观察值 N=38），字段（KataGo npzs 兼容 + 自定义扩展）：
+**每个 .npz 含 N 条样本**（观察值 N=38），字段（均为 **KataGo npzs 原生格式**，语义已于 2026-12-06 逐行对照 KataGo master `cpp/dataio/trainingwrite.h`（权威字段文档）与 `python/katago/train/data_processing_pytorch.py`（官方加载器）核实）：
 
 | 键 | 形状 | dtype | 说明 |
 |---|---|---|---|
-| `binaryInputNCHWPacked` | (N, 22, 46) | uint8 | KataGo 风格 19×19 打包二进制平面输入（22 平面 × 46 字节） |
-| `globalInputNC` | (N, 19) | float32 | KataGo 全局特征（19 维） |
-| `policyTargetsNCMove` | (N, 2, 362) | int16 | 策略目标，362 = 361 点 + 提；值域 0~约 1e4（访问计数），两行语义需对照生成端确认 |
-| `globalTargetsNC` | (N, 64) | float32 | 全局目标（含胜率、分数及大量大数值字段，语义需对照生成端确认） |
-| `scoreDistrN` | (N, 842) | int8 | 分数分类分布，每条样本 sum=100（百分比），842 个类别 |
-| `valueTargetsNCHW` | (N, 5, 19, 19) | int8 | 自定义空间价值目标（5 通道），观察值域 -120~120 |
-| `qValueTargetsNCMove` | (N, 3, 362) | int16 | 自定义 Q 值目标（3 通道 × 362 着法），观察值域约 ±32000 |
+| `binaryInputNCHWPacked` | (N, 22, 46) | uint8 | 22 个二值棋盘平面，**字节内大端位序**（点 i → 位 7−i%8，`packBits`），与 numpy `unpackbits` 默认 bitorder 一致；361 位 + 7 位零填充 |
+| `globalInputNC` | (N, 19) | float32 | KataGo 全局输入特征（19 维） |
+| `policyTargetsNCMove` | (N, 2, 362) | int16 | 访问计数目标，362 = 361 点 + 提；**C0 = 当前回合策略目标，C1 = 下一回合**（非两玩家！）；空/零权重目标写为全 1 均匀 dummy |
+| `globalTargetsNC` | (N, 64) | float32 | 全局目标（**v2 格式 64 通道**；KataGo 现行 v3 为 80 通道，官方加载器零填充）。C0-3 = 胜/负/无结果/分数（**执子方视角**）；C20 实际终局分数；C25-29 各目标权重；C36-40 历史掩码；C47 贴目；C51 回合号；C60 访问数；C63 格式版本 |
+| `scoreDistrN` | (N, 842) | int8 | 分数分类分布：842 = 2×361 + 2×60 桶（EXTRA_SCORE_DISTR_RADIUS=60），峰桶 =100（百分比）其余 0；整数贴目可分裂到相邻两桶 |
+| `valueTargetsNCHW` | (N, 5, 19, 19) | int8 | 空间价值目标：C0 终局归属 [-1,1]、C1 归属-面积差、C2-3 未来棋盘、**C4 终局目数 territory [-120,120]**（均执子方视角；对应权重为 0 时全 0） |
+| `qValueTargetsNCMove` | (N, 3, 362) | int16 | Q 值目标：C0 = winloss×32000、C1 = score×60、C2 = visits |
 
-> 注意：`valueTargetsNCHW`、`qValueTargetsNCMove`、842 维 `scoreDistrN` 并非标准 KataGo 字段，属本项目自定义扩展；精确语义以数据生成端代码为准（不在本目录）。
+> 注：旧版本文档曾称 `valueTargetsNCHW`/`qValueTargetsNCMove`/`scoreDistrN` 为"本项目自定义扩展"——**有误**，三者均为 KataGo 原生字段（见上）。STARGO 训练侧的取值约定：policy 目标用 C0（当前回合）；value 标量目标优先 `globalTargetsNC` C0−C1（胜−负），缺失时回退 `valueTargetsNCHW` C4 均值/120。对照测试：`trainer/tests/test_katago_loader.py`（以 KataGo `packBits` 移植为 ground truth 做往返验证）。
 
 **常用数据操作命令**：
 
