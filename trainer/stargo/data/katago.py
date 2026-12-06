@@ -24,6 +24,15 @@ The STARGO self-play data is KataGo-compatible with custom extensions. The key
 field is ``binaryInputNCHWPacked``: ``num_planes`` binary board planes, each
 packed little-endian into ``ceil(board^2 / 8)`` bytes (46 bytes for 19x19,
 361 bits + 7 padding). This mirrors KataGo's ``unpackBinaryBoardFromBytes``.
+
+Third-party attribution (MIT):
+    The ``npzs`` data format and the decoding approach implemented here
+    reference KataGo — Copyright 2025 David J Wu ("lightvector") and/or other
+    authors of the content in that repository, MIT licensed,
+    https://github.com/lightvector/KataGo (see its LICENSE). STARGO's code is
+    an original implementation written against the public format; KataGo's
+    copyright and permission notice are preserved here per the MIT terms.
+    KataGo is also cited as reference [12] in 论文.txt.
 """
 
 from __future__ import annotations

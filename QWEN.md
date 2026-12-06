@@ -16,6 +16,7 @@ stargo/
 ├── requirements.txt      # torch==2.15.0, torchvision==0.29.2, torchaudio==2.11.1, numpy, sgfmill==1.1.1
 ├── .python-version       # 指向 venv: /home/shimingzhe/stargo_env315t/bin/python
 ├── LICENSE               # MIT, STARGO Contributors
+├── NOTICE.md             # 第三方声明（KataGo npzs 格式/加载器参考，MIT 版权保留）
 ├── QWEN.md               # 本文件
 ├── PROJECT_STATUS.md     # Phase 1 完成状态快照（2026-11-29）
 ├── engine/               # Rust 运行时原型（Cargo 工程，产物 `stargo`，见 engine/README.md）

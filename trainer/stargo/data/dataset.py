@@ -24,6 +24,11 @@ Archives are large (~880 MB/day, ~37000 ``.npz``), so samples are streamed and
 decoded lazily rather than materialised. Train/val is split **by archive**
 (held-out days) so the two sets never share self-play games. DataLoader workers
 shard the archive list round-robin.
+
+Third-party attribution (MIT): the archive/``npzs`` layout follows KataGo —
+Copyright 2025 David J Wu ("lightvector") and/or other authors, MIT licensed,
+https://github.com/lightvector/KataGo. See also ``katago.py`` and the
+repository-root ``NOTICE.md``.
 """
 
 from __future__ import annotations

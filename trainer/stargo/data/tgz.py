@@ -25,6 +25,11 @@ directories of ``.npz`` samples (KataGo ``npzs`` layout). gzip is not
 seekable, so members are read in stream order; we stop once ``max_npz``
 ``.npz`` members have been collected to keep smoke runs fast on the ~880 MB
 archives.
+
+Third-party attribution (MIT): the ``npzs`` archive layout follows KataGo —
+Copyright 2025 David J Wu ("lightvector") and/or other authors, MIT licensed,
+https://github.com/lightvector/KataGo. See also ``katago.py`` and the
+repository-root ``NOTICE.md``.
 """
 
 from __future__ import annotations
