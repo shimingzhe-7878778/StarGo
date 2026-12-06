@@ -40,13 +40,19 @@ def iter_npz_members(
 ) -> Iterator[tuple[str, bytes]]:
     """Yield ``(member_path, npz_bytes)`` for each ``.npz`` in the archive.
 
+    Uses tar **stream mode** (``r|gz``): members are yielded in archive order
+    as the gzip stream advances, so stopping at ``max_npz`` decompresses only
+    the leading few MB of the ~880 MB archive instead of scanning the whole
+    member table (the old ``r:gz`` + ``getmembers()`` path fully decompressed
+    every archive per worker per epoch — the dominant training stall).
+
     Args:
         tgz_path: Path to a ``YYYY-MM-DDnpzs.tgz`` archive.
-        max_npz: If set, stop after this many ``.npz`` members (0/None = all).
+        max_npz: If set, stop after this many ``.npz`` members (None = all).
     """
-    with tarfile.open(tgz_path, mode="r:gz") as tf:
+    with tarfile.open(tgz_path, mode="r|gz") as tf:
         count = 0
-        for member in tf.getmembers():
+        for member in tf:
             if not member.isfile() or not member.name.endswith(".npz"):
                 continue
             fobj = tf.extractfile(member)

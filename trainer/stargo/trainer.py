@@ -249,6 +249,16 @@ def calibrate_batch_size(
             "free GPU memory or lower --vram-target-gb"
         )
     final = max(8, int(best * 0.85))
+    if cfg.max_batch > 0 and final > cfg.max_batch:
+        # Filling VRAM with batch size trades away optimizer steps: batch 1740
+        # gives ~70 steps/epoch on the 32-archive slice, which plateaus the
+        # loss. --max-batch caps it when step count matters more than VRAM.
+        print(
+            f"[auto-batch] capping {final} -> {cfg.max_batch} (--max-batch); "
+            "more optimizer steps per epoch, less VRAM used",
+            flush=True,
+        )
+        final = cfg.max_batch
     torch.cuda.empty_cache()
     print(
         f"[auto-batch] chosen batch_size={final} (largest fitting probe {best}, "
@@ -283,18 +293,30 @@ def train(
         max_files=cfg.max_files,
         max_npz=cfg.max_npz,
     )
+    # persistent_workers keeps the worker processes (and their tar/gzip
+    # streams) alive across epochs — without it every epoch re-pays the full
+    # worker spawn + archive-open cost (observed ~280 s/epoch in the 12-06 log).
+    common_loader: dict = {}
+    if cfg.num_workers > 0:
+        common_loader = dict(
+            persistent_workers=True,
+            prefetch_factor=4 if cfg.num_workers <= 8 else 2,
+        )
     train_loader = DataLoader(
         train_ds,
         batch_size=cfg.batch_size,
         shuffle=False,
         num_workers=cfg.num_workers,
         pin_memory=cfg.pin_memory and device == "cuda",
+        **common_loader,
     )
+    # Val has few archives (held-out days); spawning train-sized worker pools
+    # for it wastes minutes per epoch on idle workers.
     val_loader = DataLoader(
         val_ds,
         batch_size=cfg.batch_size,
         shuffle=False,
-        num_workers=cfg.num_workers,
+        num_workers=min(cfg.num_workers, 4),
     )
 
     optimizer = torch.optim.AdamW(

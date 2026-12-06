@@ -56,6 +56,7 @@ class TrainConfig:
     # model uses as much of the card as configured instead of a fixed guess.
     auto_batch: bool = False
     vram_target_gb: float = 20.0
+    max_batch: int = 0  # 0 = no cap; >0 caps auto-calibrated batch (more steps/epoch)
 
     # Output
     checkpoint_dir: str = "checkpoints"

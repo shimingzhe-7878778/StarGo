@@ -44,6 +44,7 @@ MAX_FILES=${MAX_FILES:-32}        # 使用的日归档数（32 天）
 MAX_NPZ=${MAX_NPZ:-100}           # 每归档取前 N 个 npz（0=不要；不限量请用大数）
 BATCH_SIZE=${BATCH_SIZE:-64}      # auto-batch 开启时仅作探测起点，最终值由显存校准决定
 VRAM_TARGET_GB=${VRAM_TARGET_GB:-20}  # 显存目标（尽量吃满 ~20GB；实际取 min(目标, 空闲×0.92)）
+MAX_BATCH=${MAX_BATCH:-0}         # auto-batch 上限（0=不限；如 512 = 换取 ~3.4 倍优化步数/epoch）
 LR=${LR:-3e-3}                    # 峰值学习率（polynomial: eta_0/(1+t)）
 # CPU 并行度：自动探测总核心数 - 2（留 2 核给主进程/系统；瓶颈在外接盘解压）
 WORKERS=${WORKERS:-$(( $(nproc) - 2 ))}
@@ -102,6 +103,7 @@ PYTHON_GIL=0 "$PYTHON" -u train_stargo.py \
     --batch-size "$BATCH_SIZE" \
     --auto-batch \
     --vram-target-gb "$VRAM_TARGET_GB" \
+    --max-batch "$MAX_BATCH" \
     --lr "$LR" \
     --warmup-epochs 0 \
     --lr-schedule polynomial \

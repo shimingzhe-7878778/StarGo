@@ -95,6 +95,13 @@ def parse_args() -> argparse.Namespace:
         default=20.0,
         help="auto-batch 的显存目标 GiB（默认 20，实际取 min(目标, 空闲显存×0.92)）",
     )
+    p.add_argument(
+        "--max-batch",
+        type=int,
+        default=0,
+        help="auto-batch 上限（0=不限）。大 batch 省显存但每 epoch 优化步数少、收敛慢；"
+        "如 512 可换 ~3.4 倍步数",
+    )
     return p.parse_args()
 
 
@@ -130,6 +137,7 @@ def main() -> int:
             num_workers=args.num_workers,
             auto_batch=args.auto_batch,
             vram_target_gb=args.vram_target_gb,
+            max_batch=args.max_batch,
             checkpoint_dir=args.checkpoint_dir,
             checkpoint_interval=args.checkpoint_interval,
             log_interval=args.log_interval,
