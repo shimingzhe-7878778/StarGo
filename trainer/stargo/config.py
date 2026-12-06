@@ -52,6 +52,10 @@ class TrainConfig:
     device: str = "cuda"
     num_workers: int = 4
     pin_memory: bool = True
+    # Auto-calibrate batch_size to fill the VRAM target (GPU only), so the
+    # model uses as much of the card as configured instead of a fixed guess.
+    auto_batch: bool = False
+    vram_target_gb: float = 20.0
 
     # Output
     checkpoint_dir: str = "checkpoints"

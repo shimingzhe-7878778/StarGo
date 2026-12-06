@@ -84,6 +84,17 @@ def parse_args() -> argparse.Namespace:
         default="polynomial",
         help="polynomial = 论文 §4.1 的 eta_0/(1+t)（默认）；cosine = 旧训练日志基线（warmup+cosine）",
     )
+    p.add_argument(
+        "--auto-batch",
+        action="store_true",
+        help="GPU 下自动校准 batch_size 吃满显存目标（倍增探测 + 0.85 安全系数），覆盖 --batch-size",
+    )
+    p.add_argument(
+        "--vram-target-gb",
+        type=float,
+        default=20.0,
+        help="auto-batch 的显存目标 GiB（默认 20，实际取 min(目标, 空闲显存×0.92)）",
+    )
     return p.parse_args()
 
 
@@ -117,6 +128,8 @@ def main() -> int:
             seed=args.seed,
             device=args.device,
             num_workers=args.num_workers,
+            auto_batch=args.auto_batch,
+            vram_target_gb=args.vram_target_gb,
             checkpoint_dir=args.checkpoint_dir,
             checkpoint_interval=args.checkpoint_interval,
             log_interval=args.log_interval,

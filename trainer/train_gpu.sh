@@ -42,9 +42,11 @@ set -euo pipefail
 EPOCHS=${EPOCHS:-10}              # 训练轮数
 MAX_FILES=${MAX_FILES:-32}        # 使用的日归档数（32 天）
 MAX_NPZ=${MAX_NPZ:-100}           # 每归档取前 N 个 npz（0=不要；不限量请用大数）
-BATCH_SIZE=${BATCH_SIZE:-64}
+BATCH_SIZE=${BATCH_SIZE:-64}      # auto-batch 开启时仅作探测起点，最终值由显存校准决定
+VRAM_TARGET_GB=${VRAM_TARGET_GB:-20}  # 显存目标（尽量吃满 ~20GB；实际取 min(目标, 空闲×0.92)）
 LR=${LR:-3e-3}                    # 峰值学习率（polynomial: eta_0/(1+t)）
-WORKERS=${WORKERS:-8}             # dataloader 并行进程（瓶颈在外接盘解压）
+# CPU 并行度：自动探测总核心数 - 2（留 2 核给主进程/系统；瓶颈在外接盘解压）
+WORKERS=${WORKERS:-$(( $(nproc) - 2 ))}
 RESUME=${1:-}                     # "resume" = 断点续训
 # ----------------------------------------
 
@@ -61,9 +63,10 @@ mkdir -p "$CKPT_DIR" "$LOG_DIR"
 echo "=== STARGO GPU 训练 ==="
 echo "模型:     mini（论文尺度，主干 ~25.4M，总 27.6M）"
 echo "数据:     $MAX_FILES 归档 × 各 $MAX_NPZ npz（val 10%）"
-echo "训练:     $EPOCHS epoch, batch $BATCH_SIZE, lr $LR (polynomial), workers $WORKERS"
+echo "训练:     $EPOCHS epoch, batch 自动校准至 ${VRAM_TARGET_GB}GB 显存目标, lr $LR (polynomial)"
+echo "CPU:      $(nproc) 核, dataloader workers $WORKERS (nproc-2)"
 echo "检查点:   $CKPT_DIR"
-echo "日志:     $LOG_FILE"
+echo "日志:     $LOG_FILE（终端同步输出：每 10 batch 一行进度 + 吞吐 + 显存占用）"
 if [ -n "$RESUME" ] && [ "$RESUME" = "resume" ]; then
     echo "模式:     断点续训（$CKPT_DIR/best.pt）"
 fi
@@ -97,13 +100,15 @@ PYTHON_GIL=0 "$PYTHON" -u train_stargo.py \
     --max-npz "$MAX_NPZ" \
     --epochs "$EPOCHS" \
     --batch-size "$BATCH_SIZE" \
+    --auto-batch \
+    --vram-target-gb "$VRAM_TARGET_GB" \
     --lr "$LR" \
     --warmup-epochs 0 \
     --lr-schedule polynomial \
     --num-workers "$WORKERS" \
     --checkpoint-dir "$CKPT_DIR" \
     --checkpoint-interval 1 \
-    --log-interval 20 \
+    --log-interval 10 \
     "${RESUME_ARG[@]}" \
     2>&1 | tee "$LOG_FILE"
 TRAIN_STATUS=${PIPESTATUS[0]}

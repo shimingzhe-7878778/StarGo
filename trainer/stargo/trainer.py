@@ -55,6 +55,15 @@ def get_lr(epoch: int, cfg: TrainConfig) -> float:
     return cfg.learning_rate * 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
+def _vram_str(device: str) -> str:
+    """Live VRAM usage (allocated/reserved GiB) for terminal logging."""
+    if device != "cuda" or not torch.cuda.is_available():
+        return ""
+    alloc = torch.cuda.memory_allocated() / 2**30
+    reserved = torch.cuda.memory_reserved() / 2**30
+    return f" vram={alloc:.1f}/{reserved:.1f}GB"
+
+
 def train_epoch(
     model: nn.Module,
     loader: DataLoader,
@@ -67,6 +76,12 @@ def train_epoch(
     model.train()
     totals = {"policy": 0.0, "value": 0.0, "score": 0.0, "total": 0.0}
     count = 0
+    samples_done = 0
+    t_start = time.time()
+    lr = get_lr(epoch, cfg)
+    for param_group in optimizer.param_groups:
+        param_group["lr"] = lr
+    print(f"epoch {epoch}: start (lr={lr:.2e}, batch={cfg.batch_size})", flush=True)
     for batch_idx, sample in enumerate(loader):
         planes = sample["input"].to(device)
         global_feats = sample["global"].to(device)
@@ -93,14 +108,23 @@ def train_epoch(
         for k in totals:
             totals[k] += breakdown[k]
         count += 1
+        samples_done += planes.shape[0]
         if cfg.log_interval > 0 and (batch_idx + 1) % cfg.log_interval == 0:
             # IterableDataset-backed loaders raise TypeError from len().
             try:
                 total = len(loader)
+                pct = f" ({100.0 * (batch_idx + 1) / total:.1f}%)"
             except TypeError:
                 total = "?"
-            print(f"  epoch {epoch} batch {batch_idx + 1}/{total}: "
-                  f"loss={loss.item():.4f}")
+                pct = ""
+            elapsed = time.time() - t_start
+            rate = samples_done / max(1e-6, elapsed)
+            print(
+                f"  epoch {epoch} batch {batch_idx + 1}/{total}{pct}: "
+                f"loss={loss.item():.4f} {rate:.0f} samples/s ({elapsed:.0f}s)"
+                f"{_vram_str(device)}",
+                flush=True,
+            )
 
     return {k: v / max(1, count) for k, v in totals.items()}
 
@@ -156,6 +180,84 @@ def save_checkpoint(
     )
 
 
+def calibrate_batch_size(
+    model: nn.Module, mc: ModelConfig, cfg: TrainConfig, device: str
+) -> int:
+    """Find the largest batch size that fits the VRAM target via probe runs.
+
+    Doubling search from 16: each probe does a real forward+backward+optimizer
+    step on dummy data (so AdamW state allocations count too), measures peak
+    CUDA memory, and stops at the first size that exceeds the target or OOMs.
+    The chosen size applies a 0.85 safety factor against fragmentation and
+    real-batch variance. GPU-only; other devices return the configured size.
+    """
+    if device != "cuda" or not torch.cuda.is_available():
+        return cfg.batch_size
+
+    free, _total = torch.cuda.mem_get_info()
+    target = min(int(cfg.vram_target_gb * 2**30), int(free * 0.92))
+    print(
+        f"[auto-batch] free VRAM {free / 2**30:.1f}GB, target {target / 2**30:.1f}GB "
+        f"(cfg {cfg.vram_target_gb:.0f}GB)",
+        flush=True,
+    )
+
+    # lr=0 probe optimizer: allocates AdamW state without moving weights.
+    opt = torch.optim.AdamW(model.parameters(), lr=0.0)
+
+    def probe(b: int) -> float:
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        planes = torch.randn(b, mc.num_planes, mc.board, mc.board, device=device)
+        gfeats = torch.randn(b, mc.global_dim, device=device)
+        out = model(planes, gfeats)
+        loss, _ = total_loss(
+            out["policy_logits"],
+            out["value"],
+            out["score_logits"],
+            torch.zeros_like(out["policy_logits"]),
+            torch.zeros_like(out["value"]),
+            torch.zeros_like(out["score_logits"]),
+            cfg.w_policy,
+            cfg.w_value,
+            cfg.w_score,
+        )
+        loss.backward()
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        return torch.cuda.max_memory_allocated()
+
+    best = 0
+    b = 16
+    while b <= 8192:
+        try:
+            peak = probe(b)
+        except RuntimeError as e:
+            if "out of memory" not in str(e).lower():
+                raise
+            print(f"[auto-batch] OOM at batch {b}, stopping search", flush=True)
+            break
+        print(f"[auto-batch] batch {b}: peak {peak / 2**30:.1f}GB", flush=True)
+        if peak > target:
+            break
+        best = b
+        b *= 2
+
+    if best == 0:
+        raise RuntimeError(
+            f"cannot fit even batch 16 within the {target / 2**30:.1f}GB VRAM target; "
+            "free GPU memory or lower --vram-target-gb"
+        )
+    final = max(8, int(best * 0.85))
+    torch.cuda.empty_cache()
+    print(
+        f"[auto-batch] chosen batch_size={final} (largest fitting probe {best}, "
+        f"safety 0.85)",
+        flush=True,
+    )
+    return final
+
+
 def train(
     cfg: TrainConfig,
     resume_from: Optional[str] = None,
@@ -164,6 +266,15 @@ def train(
     """Full training run. Returns final validation loss breakdown."""
     device = cfg.device if torch.cuda.is_available() or cfg.device == "cpu" else "cpu"
     print(f"device: {device}")
+
+    # Model (built before the DataLoader so VRAM auto-calibration can resize
+    # the batch before workers are spawned).
+    mc = model_cfg if model_cfg is not None else ModelConfig()
+    model = STARGO(mc).to(device)
+    print(f"model params: {sum(p.numel() for p in model.parameters()):,}")
+
+    if cfg.auto_batch:
+        cfg.batch_size = calibrate_batch_size(model, mc, cfg, device)
 
     # Data
     train_ds, val_ds = build_datasets(
@@ -185,10 +296,6 @@ def train(
         shuffle=False,
         num_workers=cfg.num_workers,
     )
-
-    # Model
-    model = STARGO(model_cfg if model_cfg is not None else ModelConfig()).to(device)
-    print(f"model params: {sum(p.numel() for p in model.parameters()):,}")
 
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay
