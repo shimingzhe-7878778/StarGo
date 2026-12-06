@@ -12,8 +12,6 @@ pub struct EpochStats {
     /// Total training steps taken across all modules this round (the core
     /// networks do real SGD; auxiliary modules count placeholder steps).
     pub steps: u64,
-    /// SG-MAS entries live after the inference path of this round.
-    pub sgmas_entries: usize,
     /// Sum of modules activated by LFCS across the inference positions.
     pub activated: usize,
     /// Chinese-rule area score `(black, white)` of the synthetic game's final
@@ -43,7 +41,7 @@ impl std::fmt::Display for TrainingReport {
         for e in &self.epochs {
             write!(
                 f,
-                "  round {:>2}: f_θ={:.4} g_φ={:.4} d_ψ={:.4} route={:.4} rule={:.4} titans={:.4} | steps={} sgmas={} activated={}\n",
+                "  round {:>2}: f_θ={:.4} g_φ={:.4} d_ψ={:.4} route={:.4} rule={:.4} titans={:.4} | steps={} activated={}\n",
                 e.epoch,
                 e.losses.f_theta,
                 e.losses.g_phi,
@@ -52,7 +50,6 @@ impl std::fmt::Display for TrainingReport {
                 e.losses.rule_expert,
                 e.losses.titans,
                 e.steps,
-                e.sgmas_entries,
                 e.activated,
             )?;
             if let Some((b, w)) = e.game_score {

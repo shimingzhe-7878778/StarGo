@@ -7,8 +7,8 @@
 //!   steps.
 //! * **Inference path** (`inference_pass`) — a live rule-engine position →
 //!   features → routing/LFCS activation → MCTS (f_θ selection + g_φ look-ahead)
-//!   → rule-expert compliance gate → fusion → d_ψ decision + budget negotiation
-//!   → SG-MAS store. This is where the search-side modules actually interact.
+//!   → rule-expert compliance gate → fusion → d_ψ decision + budget negotiation.
+//!   This is where the search-side modules actually interact.
 
 use crate::config::Config;
 use crate::data::sample::Sample;
@@ -16,8 +16,6 @@ use crate::go::board::Board;
 use crate::go::game::RandomGame;
 use crate::go::rule_engine::RuleEngine;
 use crate::go::scoring::{score, winner, DEFAULT_KOMI, ScoringRule};
-use crate::go::zobrist::Zobrist;
-use crate::memory::sg_mas::{SgEntry, SgMas};
 use crate::modules::lookahead::board_to_feature;
 use crate::modules::{
     CognitiveCalibrator, Decision, DriftMonitor, FederatedRouter, FrozenBackbone, Fusion,
@@ -58,10 +56,9 @@ pub struct TrainingEngine {
     pub drift: DriftMonitor,
     pub cognition: CognitiveCalibrator,
 
-    // search / scheduling / memory
+    // search / scheduling
     pub mcts: Mcts,
     pub lfcs: LfcsScheduler,
-    pub sgmas: SgMas,
 
     pub version: u64,
 }
@@ -92,7 +89,6 @@ impl TrainingEngine {
             Rng::new(cfg.seed ^ 0xBEEF),
         );
         let lfcs = LfcsScheduler::new(8);
-        let sgmas = SgMas::new(Zobrist::init(cfg.seed), 1);
 
         TrainingEngine {
             cfg,
@@ -112,7 +108,6 @@ impl TrainingEngine {
             cognition,
             mcts,
             lfcs,
-            sgmas,
             version: 1,
         }
     }
@@ -261,25 +256,9 @@ impl TrainingEngine {
         let fused = self.fusion.fuse(&results, summary.lambda_sparse);
 
         // Decision + proactive budget negotiation.
-        let (dec, budget) = self.d_psi.decide(&summary);
+        let (_, budget) = self.d_psi.decide(&summary);
         let hw = self.hw.state();
         let resp = self.meta.process(&budget, &hw);
-
-        // SG-MAS: store this position's memory entry.
-        self.sgmas.store(
-            board,
-            SgEntry {
-                value: fused.p_win,
-                policy: results
-                    .first()
-                    .map(|b| b.policy.clone())
-                    .unwrap_or_default(),
-                q: vec![dec],
-                uncertainty: summary.uncertainty,
-                version: self.version,
-                meta: 0,
-            },
-        );
 
         // Reflect the hardware/PSI feedback into the adapter + meta-controller.
         self.hw.set_psi_level(if resp.approved { 0 } else { 1 });
@@ -289,7 +268,6 @@ impl TrainingEngine {
             activated: self.lfcs.activated_count(),
             compliant: n_compliant,
             p_win: fused.p_win,
-            sgmas_entries: self.sgmas.len(),
         }
     }
 
@@ -357,7 +335,6 @@ impl TrainingEngine {
             samples: samples.len(),
             losses: acc,
             steps,
-            sgmas_entries: self.sgmas.len(),
             activated: activated_total,
             game_score: Some(game_score),
             game_winner,
@@ -380,7 +357,7 @@ impl TrainingEngine {
     /// Count of distinct top-level module units in the engine.
     pub fn module_count(&self) -> usize {
         // backbone, titans, lora, router, f_θ, g_φ, d_ψ, rule_gate, fusion,
-        // meta, hw, drift, cognition, mcts, lfcs, sgmas
-        16
+        // meta, hw, drift, cognition, mcts, lfcs
+        15
     }
 }

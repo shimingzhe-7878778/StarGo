@@ -14,7 +14,7 @@ use super::{StepTracker, Trainable};
 #[derive(Debug, Clone)]
 pub struct MetaController {
     pub net: Mlp,
-    /// Shared buffer pool size (search/SG-MAS).
+    /// Shared buffer pool size (search).
     pub buffer_pool: usize,
     /// δ: fraction of the pool shrunk on a PSI warning (paper: 10%).
     pub pool_delta_frac: f32,

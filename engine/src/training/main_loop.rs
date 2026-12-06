@@ -34,7 +34,7 @@ pub fn run_training(cfg: &Config) -> anyhow::Result<TrainingReport> {
         let stats = engine.epoch(&samples, &game, e);
         match stats.game_score {
             Some((b, w)) => log::info!(
-                "round {:>2} | f_θ={:.4} g_φ={:.4} d_ψ={:.4} route={:.4} rule={:.4} titans={:.4} | steps={} sgmas={} activated={} | game area {b:.1} : {w:.1}",
+                "round {:>2} | f_θ={:.4} g_φ={:.4} d_ψ={:.4} route={:.4} rule={:.4} titans={:.4} | steps={} activated={} | game area {b:.1} : {w:.1}",
                 stats.epoch,
                 stats.losses.f_theta,
                 stats.losses.g_phi,
@@ -43,11 +43,10 @@ pub fn run_training(cfg: &Config) -> anyhow::Result<TrainingReport> {
                 stats.losses.rule_expert,
                 stats.losses.titans,
                 stats.steps,
-                stats.sgmas_entries,
                 stats.activated,
             ),
             None => log::info!(
-                "round {:>2} | f_θ={:.4} g_φ={:.4} d_ψ={:.4} route={:.4} rule={:.4} titans={:.4} | steps={} sgmas={} activated={}",
+                "round {:>2} | f_θ={:.4} g_φ={:.4} d_ψ={:.4} route={:.4} rule={:.4} titans={:.4} | steps={} activated={}",
                 stats.epoch,
                 stats.losses.f_theta,
                 stats.losses.g_phi,
@@ -56,7 +55,6 @@ pub fn run_training(cfg: &Config) -> anyhow::Result<TrainingReport> {
                 stats.losses.rule_expert,
                 stats.losses.titans,
                 stats.steps,
-                stats.sgmas_entries,
                 stats.activated,
             ),
         }

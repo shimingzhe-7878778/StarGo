@@ -9,8 +9,8 @@ use crate::data::sample::Sample;
 /// CNN+Swin backbone; 64 keeps the linear stubs cheap while exercising the flow).
 pub const FEATURE_DIM: usize = 64;
 
-/// Feature vector plus a weight-version tag (the `tau` in the SG-MAS / routing
-/// design). The version tag is what makes cross-version similarity gating possible.
+/// Feature vector plus a weight-version tag (the `tau` in the routing design).
+/// The version tag is what makes cross-version gating possible.
 #[derive(Debug, Clone)]
 pub struct Features {
     pub data: Vec<f32>,
@@ -163,7 +163,6 @@ pub struct InferencePassStats {
     pub activated: usize,
     pub compliant: usize,
     pub p_win: f32,
-    pub sgmas_entries: usize,
 }
 
 /// Normalise a `(2, 362)` int16 policy target into a 362-dim visit

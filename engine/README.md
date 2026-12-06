@@ -44,7 +44,7 @@ engine/src/
 │   ├── board.rs         #   19×19 棋盘 / 361+提 着法空间 / 提子计数
 │   ├── rule_engine.rs   #   合法着、落子、提子、自杀、一点劫 + 位置超劫(PositionHistory)
 │   ├── scoring.rs       #   比目(中国规则) / 计点(日本规则) + 死子 + 胜负判定
-│   ├── zobrist.rs       #   D4 规范化 Zobrist 哈希（SG-MAS 键）+ raw_key(超劫)
+│   ├── zobrist.rs       #   D4 规范化 Zobrist 哈希 + raw_key(位置超劫)
 │   └── game.rs          #   随机合法棋局生成器（推理路径的数据源）
 ├── data/                # 数据管线（真实）
 │   ├── npy.rs           #   .npy 二进制解析（v1.0/v2.0，u1/i1/i2/f4）
@@ -69,8 +69,6 @@ engine/src/
 ├── search/
 │   ├── mcts.rs          #   MCTS 空壳（f_θ 选择 + g_φ 规则引擎前瞻）
 │   └── lfcs.rs          #   LFCS 无锁并发调度（公告板 + 钉住内存 + 看门狗）
-├── memory/
-│   └── sg_mas.rs        #   SG-MAS 局内情景记忆（Zobrist 键 + 融合相似度 + 漏斗 + 双通道）
 └── training/
     ├── engine.rs        #   TrainingEngine：组装全部模块，驱动两条数据流
     ├── main_loop.rs     #   run_training：Algorithm 11 主环
@@ -86,7 +84,7 @@ engine/src/
    规则专家/Titans/LoRA/元控制器 保留占位 `step`。
 2. **推理路径** `inference_pass`（合成规则引擎棋局的每个局面）：
    `局面 → 特征 → 路由 → LFCS 激活 → MCTS(f_θ 选择 + g_φ 前瞻) → 规则专家合规门
-   → 融合 → d_ψ 决策 + 预算协商 → SG-MAS 存储`。每轮开始前 MCTS 的 f_θ/g_φ
+   → 融合 → d_ψ 决策 + 预算协商`。每轮开始前 MCTS 的 f_θ/g_φ
    副本从训练侧刷新；轮末规则引擎对合成棋局终局做**比目计分**并记入报告。
 
 ## 已知简化 / 待办

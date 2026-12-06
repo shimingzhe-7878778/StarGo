@@ -5,7 +5,7 @@
 本目录是 **STARGO**（模块化围棋 AI 系统）的工作目录（git 仓库，master 分支），包含 Rust 运行时原型、Python 训练侧、数据归档与日志。
 
 - 项目规格定义在同目录的 `论文.txt`（英文概念论文，**776 行，2026-12-05 大幅修订**）：*A Modular AI Game-Playing Architecture Based on Static Frozen Backbone and Multi-Process Isolation for Computer Go*。
-- 架构核心：静态冻结的 CNN + Swin Transformer 混合主干（约 25M 参数，训练日志显示 25,106,944）+ 可独立训练（Expert Iteration，监督式）的 MCTS 神经模块：搜索策略网络 f_θ（**新版规格 §3.4：4 层 MLP、隐藏 256、输入 640 维 = F_final(512) ⊕ 搜索树状态向量(128)**）、前瞻评估网络 g_φ（混合监督：冻结评估器 + 规则引擎锚点）、决策网络 d_ψ；另有 5 个 LoRA 风格分支、Titans 长期记忆、规则专家合规门、元控制器与 LFCS 无锁并发调度。**SG-MAS 局内情景记忆章节已从新版论文移除**（原 §3.13）；`engine/src/memory/sg_mas.rs` 尚存，去留待定。
+- 架构核心：静态冻结的 CNN + Swin Transformer 混合主干（约 25M 参数，训练日志显示 25,106,944）+ 可独立训练（Expert Iteration，监督式）的 MCTS 神经模块：搜索策略网络 f_θ（**新版规格 §3.4：4 层 MLP、隐藏 256、输入 640 维 = F_final(512) ⊕ 搜索树状态向量(128)**）、前瞻评估网络 g_φ（混合监督：冻结评估器 + 规则引擎锚点）、决策网络 d_ψ；另有 5 个 LoRA 风格分支、Titans 长期记忆、规则专家合规门、元控制器与 LFCS 无锁并发调度。**SG-MAS 局内情景记忆章节已从新版论文移除**（原 §3.13），`engine/src/memory/` 亦已于 2026-12-06 按用户决策彻底移除（稀疏度检测的相似检索职能由 Titans 记忆库承接，论文 §3.9/Algorithm 3）。
 - 源代码已在本仓库：`engine/`（Rust 运行时原型）+ `trainer/`（Python 训练侧，监督核心）。论文声明完整端到端实现将在录用后开源（MIT，见 `LICENSE`）。
 
 ## 目录结构
@@ -56,7 +56,7 @@ stargo/
 
 - **真实**：数据管线（`.tgz→.npz→.npy` 解析 7 字段）；围棋规则引擎（合法着/落子/提子/自杀/一点劫/**位置超劫**/**比目·计点计分**/提子计数）；D4 规范化 Zobrist 哈希；f_θ/g_φ/d_ψ/路由 手写反传 + 真实 loss（KL/MSE/交叉熵）随轮次下降；手写反传经 f64 有限差分单测严格校验。
 - **简化/占位**：Titans/LoRA/规则专家/元控制器/认知校准的 `step` 只计数（论文中本就离线冻结或延后）；MCTS 空壳（f_θ 选择 + g_φ 规则引擎前瞻，每轮从训练侧刷新副本）；LFCS 单线程结构演示；DFPN 覆盖桩；硬件 cgroups/PSI 模拟。
-- **两条数据流**（Algorithm 11）：训练路径消费真实 npz 特征与标签；推理路径用规则引擎生成的合成棋局驱动 MCTS→规则专家门→融合→d_ψ→SG-MAS→LFCS，轮末规则引擎对终局比目计分入报告。
+- **两条数据流**（Algorithm 11）：训练路径消费真实 npz 特征与标签；推理路径用规则引擎生成的合成棋局驱动 MCTS→规则专家门→融合→d_ψ→LFCS，轮末规则引擎对终局比目计分入报告。
 - 运行：`cd engine && cargo run -- --archive ../data/2026-01-01npzs.tgz --max-npz 4`（默认 5 轮、lr 0.1）；权重桥验证：`cargo run -- --verify-weights --weights ../checkpoints/stargo_heads.safetensors`（exit 0=通过）；测试：`cargo test --lib`（23 项全绿）。详见 `engine/README.md`。
 
 ## 数据格式（data/）
@@ -133,5 +133,5 @@ cd ../engine && cargo run -- --verify-weights --weights ../checkpoints/stargo_he
 
 1. **不要把 data/、checkpoints/*.pt、日志提交 git**（`.gitignore` 已排除 `data/sgf/*.sgf`、`data/training/*.pt`、`checkpoints/*.pt`、`*.log`）。gitignore 中还预留了构建产物（`build/`、`*.o/*.so`、`stargo` 可执行文件——按技术栈决策，`stargo` 应为 Rust 推理引擎产物）与 `data/sgf/*.sgf`（职业棋谱，论文中用于 5 风格聚类预训练）。
 2. **数据盘是外接存储（/run/media/...）**：157GB、每日归档 879MB，全量遍历或全量解压非常耗时且占用磁盘；优先用 `tar -tzf` 列表 + 单文件解压做探查。
-3. 日志与论文中的模块命名（f_θ/g_φ/d_ψ、Titans、LFCS、规则专家、元控制器）以 `论文.txt` 为权威定义；涉及论文概念时先读对应章节（架构 3.x、训练管线 4.x、算法伪码第 5 章）。**注意：SG-MAS 已在 2026-12-05 论文修订中移除**（原 §3.13）；`engine/src/memory/sg_mas.rs`、`QWEN.md` 旧版描述与 `PROJECT_STATUS.md` 中的 SG-MAS 引用待清理决策。
+3. 日志与论文中的模块命名（f_θ/g_φ/d_ψ、Titans、LFCS、规则专家、元控制器）以 `论文.txt` 为权威定义；涉及论文概念时先读对应章节（架构 3.x、训练管线 4.x、算法伪码第 5 章）。**SG-MAS 已彻底移除**（2026-12-05 论文修订删除原 §3.13；2026-12-06 engine 代码与文档同步清理，模块数 16→15）；`PROJECT_STATUS.md` 为 Phase 1 历史快照，保留原记录并加移除注记。
 4. 论文是概念性框架，数值阈值与具体超参"留待开源参考实现"——本目录的日志配置是当前实际使用的训练参数基线。
