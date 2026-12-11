@@ -112,6 +112,8 @@ mkdir -p /tmp/npz_probe && tar -xzf data/2026-01-01npzs.tgz \
 
 学习率调度：默认 `polynomial`（**论文 §4.1 新规格**：η_t = η_0/(1+t)，Robbins-Monro 收敛）；`--lr-schedule cosine` 回退旧日志基线（warmup+cosine）。优化器 AdamW（wd 1e-4），每 epoch 验证 + best.pt 检查点 + `--resume` 断点续训。
 
+**增广策略（用户决策 2026-12-11 纠正 12-06，硬约束）**：训练集做 **D4 对称增广**（翻转+旋转，50% 概率随机 8 个对称之一；policy 目标 361 点同步变换，pass 元素不动），验证集不增广。**明确不做**：包括但不限于"哈希推广"和"局部匹配"在内的任何其他增广。实现：`dataset.py apply_random_symmetry()`（`np.rot90(axes=(1,2))` 保证平面与 policy 一致；保留 `apply_mirror_flip` 别名向后兼容）；测试：`tests/test_augmentation.py`（6 项全过）。
+
 ```bash
 cd trainer
 # 真实训练最简原型（mini + 真实数据；GPU 显存被占时用 cpu）
