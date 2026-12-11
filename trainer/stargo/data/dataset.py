@@ -43,6 +43,7 @@ from torch.utils.data import IterableDataset
 
 from . import tgz as _tgz
 from .katago import (
+    BOARD,
     MOVES,
     normalize_policy,
     score_distribution,
@@ -60,6 +61,81 @@ F_SCORE = "scoreDistrN"
 F_VALUE = "valueTargetsNCHW"
 
 
+def _d4_symmetry(k: int, flip: bool):
+    """Return the (planes, policy-board) transform pair for one D4 element.
+
+    The 8 elements are enumerated as: first ``flip`` (mirror the column axis,
+    a -> a[:, :, ::-1]), then rotate clockwise by ``k`` * 90° using
+    ``np.rot90(a, k, axes=(1, 2))`` for planes (H, W) and ``np.rot90(bd, k)``
+    for the 2-D policy board. ``k=0, flip=False`` is the identity.
+
+    Mapping for a point (r, c) on a 19x19 board (after flip, then rot90^k CW):
+      k=0,flip=0: (r, c)          identity
+      k=0,flip=1: (r, 18-c)       horizontal mirror
+      k=1,flip=0: (18-c, r)       rot90 CW
+      k=1,flip=1: (18-c, 18-r)    rot90 CW ∘ mirror
+      k=2,flip=0: (18-r, 18-c)    rot180
+      k=2,flip=1: (18-r, c)       rot180 ∘ mirror = vertical mirror
+      k=3,flip=0: (c, 18-r)       rot270 CW (= 90 CCW)
+      k=3,flip=1: (c, r)          rot270 CW ∘ mirror = transpose
+
+    This is the user-approved augmentation space (2026-12-11): flips +
+    rotations YES, everything else NO.
+    """
+    def planes_t(a):
+        # a: (num_planes, H, W)
+        b = a[:, :, ::-1] if flip else a
+        if k:
+            return np.ascontiguousarray(np.rot90(b, k, axes=(1, 2)))
+        return np.ascontiguousarray(b)
+
+    def policy_t(bd):
+        # bd: (H, W)
+        x = bd[:, ::-1] if flip else bd
+        if k:
+            return np.ascontiguousarray(np.rot90(x, k))
+        return np.ascontiguousarray(x)
+
+    return planes_t, policy_t
+
+
+def apply_random_symmetry(
+    sample: Dict[str, torch.Tensor], rng: np.random.Generator, prob: float = 0.5
+) -> Dict[str, torch.Tensor]:
+    """Random D4 symmetry augmentation — user decision (2026-12-11):
+    flips AND rotations only, nothing else.
+
+    Explicitly excluded by the user: any other augmentation including-but-not-
+    limited-to hash-based generalisation (哈希推广) and local matching (局部匹配).
+
+    One of the 8 D4 symmetries (identity included, so the effective
+    augmentation rate is ``prob``) is applied with probability ``prob``. The
+    policy target is transformed consistently with the planes: the 361 board
+    points reshape to (19, 19), apply the same symmetry, flatten back; the
+    pass element (index 361) is untouched. Scalar targets (value win-loss,
+    score distribution) are symmetry-invariant, and global input features are
+    not transformed — matching KataGo's official loader, which symmetrises
+    planes and move-space targets only.
+    """
+    if rng.random() >= prob:
+        return sample
+    k = int(rng.integers(0, 4))
+    flip = bool(rng.integers(0, 2))
+    planes_t, policy_t = _d4_symmetry(k, flip)
+    sample["input"] = torch.from_numpy(planes_t(sample["input"].numpy()))
+    dist = sample["policy_target"].numpy()
+    board = policy_t(dist[: MOVES - 1].reshape(BOARD, BOARD))
+    sample["policy_target"] = torch.from_numpy(
+        np.ascontiguousarray(np.concatenate([board.reshape(-1), dist[MOVES - 1 :]]), dtype=np.float32)
+    )
+    return sample
+
+
+# Backwards-compatible alias: the function was renamed when rotations were
+# added to the approved augmentation space (2026-12-11).
+apply_mirror_flip = apply_random_symmetry
+
+
 class StargoDataset(IterableDataset):
     """Streams typed samples from a list of ``.tgz`` archives."""
 
@@ -70,6 +146,7 @@ class StargoDataset(IterableDataset):
         num_planes: int = 22,
         global_dim: int = 19,
         score_dim: int = 842,
+        augment: bool = False,
     ) -> None:
         super().__init__()
         if not archive_paths:
@@ -79,6 +156,10 @@ class StargoDataset(IterableDataset):
         self.num_planes = num_planes
         self.global_dim = global_dim
         self.score_dim = score_dim
+        self.augment = augment
+        # Re-seeded per __iter__ (OS entropy) so parallel workers never share
+        # symmetry patterns; KataGo's official loader seeds from os.urandom too.
+        self._rng = np.random.default_rng()
 
     def _archives_for_worker(self) -> List[str]:
         info = torch.utils.data.get_worker_info()
@@ -122,12 +203,16 @@ class StargoDataset(IterableDataset):
             yield sample
 
     def __iter__(self) -> Iterator[Dict[str, torch.Tensor]]:
+        self._rng = np.random.default_rng()
         for path in self._archives_for_worker():
             if not os.path.exists(path):
                 raise FileNotFoundError(f"archive not found: {path}")
             for member, npz_bytes in _tgz.iter_npz_members(path, self.max_npz):
                 with _tgz.open_npz(npz_bytes) as npz:
-                    yield from self._decode_npz(npz, member)
+                    for sample in self._decode_npz(npz, member):
+                        if self.augment:
+                            sample = apply_random_symmetry(sample, self._rng)
+                        yield sample
 
 
 def discover_archives(data_dir: str) -> List[str]:
@@ -165,6 +250,10 @@ def build_datasets(
         train_archives = archives[:1]
 
     common = dict(max_npz=max_npz, num_planes=num_planes, global_dim=global_dim, score_dim=score_dim)
-    train_ds = StargoDataset(train_archives, **common)
+    # Augmentation policy (user decision 2026-12-11): random D4 symmetries
+    # (flips + rotations) on the training set ONLY — no hash-based
+    # generalisation, no local matching, nothing else. Validation stays
+    # un-augmented.
+    train_ds = StargoDataset(train_archives, augment=True, **common)
     val_ds = StargoDataset(val_archives or train_archives[:1], **common)
     return train_ds, val_ds
