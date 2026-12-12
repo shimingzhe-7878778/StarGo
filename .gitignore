@@ -34,6 +34,10 @@ compile_commands.json
 /logs/
 *.log
 
+# 工具运行时状态（不入库）：.zvec-grep/ 为语义索引存储，.qwen/ 为会话配置
+.zvec-grep/
+.qwen/
+
 # 临时文件
 *.tmp
 .DS_Store
