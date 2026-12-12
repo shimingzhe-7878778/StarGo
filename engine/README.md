@@ -101,10 +101,18 @@ engine/src/
   （Titans/LoRA/规则专家/认知校准）仍是占位 `step`。g_φ 的
   512 维原型特征（48 个真实字段零填充）对胜率的区分度有限，其 loss 会收敛到
   一个**特征信息地板**（非 bug，是特征表达上限）。
+- **f_θ §3.4 剩余规格已落地（2026-12-12）**：γ_θ 边衰减小 MLP
+  （Algorithm 3 line 5：输入 [depth, 子Q方差] → sigmoid 输出，EI 手写反传
+  `train_decay`；`backprop_q` 实现 Q ← Q + (Γ·v − Q)/N）+ 深度一致性损失
+  （Algorithm 3 line 17：λ_depth=0.1，全 362 维动作空间 MSE，softmax Jacobian
+  手写梯度 `depth_consistency`；原型为逐深度项顺序 SGD 微步）。接线在
+  `train_on_sample` 的 KL SGD 步之后（避免 forward_train 清零已累积梯度）。
+  原型边界：树为单聚合边（q=0, n=1），depth/q_var 为根节点占位，待完整
+  MCTS 树落地后换真实统计。
 - **论文规格对齐（2026-12-06，跟进 776 行修订版）**：f_θ（§3.4：4 层 MLP/隐藏
   256/输入 640 = F_final(512) ⊕ 树状态(128)）、Titans（§3.2：3 层/隐藏 512）、
   元控制器（§4.5：4 层/隐藏 256，He 初始化防深栈爆炸）、规则专家自有路由头
-  （§3.5.2.2）均已按规格落实；引擎参数 114K→1.91M，37 项单测全绿（含 rng
+  （§3.5.2.2）均已按规格落实；引擎参数 114K→1.91M，40 项单测全绿（含 rng
   溢出回归 2 项——`next_f32` 曾除 2^23 导致样本越界，已修）。主干（CNN+Swin forward）**本体**
   仍是 Linear 桩——只对齐全局 I/O 契约（512 维 F_final），本体待 Python 侧产出
   预训练主干检查点后实现（`train/frozen_backbone/` 目前为空）。

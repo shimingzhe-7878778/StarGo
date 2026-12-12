@@ -40,6 +40,9 @@ const FEEDBACK_DIM: usize = 8;
 /// Algorithm 8 outer-loop scale: π_meta moves at this fraction of the module
 /// learning rate per closed task (meta-updates must be gentler than inner).
 const META_OUTER_LR_SCALE: f32 = 0.001;
+/// Number of depth terms in the §3.4 depth-consistency loss (Algorithm 3
+/// line 17); the prototype evaluates root + one deeper tree state.
+const DEPTH_CONSISTENCY_TERMS: usize = 2;
 
 pub struct TrainingEngine {
     pub cfg: Config,
@@ -220,6 +223,23 @@ impl TrainingEngine {
         let lr = self.cfg.learning_rate;
         let ds = |i: usize| self.drift.lr_scale.get(i).copied().unwrap_or(1.0);
         self.f_theta.step(lr * ds(0));
+
+        // f_θ §3.4 residual pieces (Algorithm 3), run *after* the KL SGD step
+        // because their per-term `forward_train` would zero the cached KL
+        // gradient otherwise.
+        // Depth consistency (line 17): π̃^(ℓ) vs the stop-gradient search
+        // target, λ_depth = 0.1 folded inside the module.
+        losses.f_theta +=
+            self.f_theta.depth_consistency(&f_final, 0, DEPTH_CONSISTENCY_TERMS, &visit, lr * ds(0));
+        // γ_θ EI (line 5): drive the backpropagated anchored value toward the
+        // sample's value target (territory mean / 120). The shell exercises a
+        // single aggregated edge (q = 0, n = 1); depth/q_var inputs are root
+        // placeholders until the full MCTS tree lands.
+        let vt = s.value_target.iter().map(|&x| x as f32).sum::<f32>()
+            / s.value_target.len().max(1) as f32
+            / 120.0;
+        losses.f_theta +=
+            self.f_theta.train_decay(0.0, 0.25, 0.0, 1.0, anchor, vt.clamp(-1.0, 1.0), lr * ds(0));
         self.g_phi.step(lr * ds(1));
         self.d_psi.step(lr * ds(2));
         self.router.step(lr * ds(3));
