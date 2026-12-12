@@ -10,6 +10,7 @@
 //!   → rule-expert compliance gate → fusion → d_ψ decision + budget negotiation.
 //!   This is where the search-side modules actually interact.
 
+use crate::backbone::HybridBackboneNet;
 use crate::config::Config;
 use crate::data::sample::Sample;
 use crate::go::board::Board;
@@ -50,6 +51,10 @@ pub struct TrainingEngine {
 
     // neural modules
     pub backbone: FrozenBackbone,
+    /// The real CNN+Swin backbone body (paper §3.2), loaded from an exported
+    /// safetensors file via `--backbone-weights`. When absent, the training
+    /// path falls back to the frozen linear stub. Frozen: never stepped.
+    pub trunk: Option<HybridBackboneNet>,
     pub titans: TitansMemory,
     pub lora: LoraBranches,
     pub router: FederatedRouter,
@@ -103,6 +108,7 @@ impl TrainingEngine {
             cfg,
             rng,
             backbone,
+            trunk: None,
             titans,
             lora,
             router,
@@ -122,8 +128,13 @@ impl TrainingEngine {
     }
 
     /// Compose the final feature `F_final = α·F_bb + (1-α)·(F_adapt ⊙ F_Titans)`.
-    fn compose_final_feature(&mut self, raw: &[f32]) -> (Vec<f32>, f32) {
-        let f_bb = self.backbone.forward(raw);
+    /// `planes` (22 × board² unpacked) selects the real CNN+Swin backbone
+    /// when loaded; otherwise the frozen linear stub consumes `raw`.
+    fn compose_final_feature(&mut self, raw: &[f32], planes: Option<&[f32]>) -> (Vec<f32>, f32) {
+        let f_bb = match (planes, self.trunk.as_mut()) {
+            (Some(p), Some(trunk)) => trunk.forward(p),
+            _ => self.backbone.forward(raw),
+        };
         let (f_tit, surprise) = self.titans.correct(&f_bb);
         let f_adapt = self.lora.adapt(0, &f_bb);
         let f_final: Vec<f32> = f_bb
@@ -153,7 +164,10 @@ impl TrainingEngine {
     /// accumulates its real loss into `losses`.
     pub fn train_on_sample(&mut self, s: &Sample, losses: &mut ModuleLosses) {
         let raw = extract_raw_feature(s);
-        let (f_final, surprise) = self.compose_final_feature(&raw);
+        // Real backbone path: unpack the KataGo-packed planes (big-endian
+        // within byte, point i → bit 7 − i%8) and run the CNN+Swin body.
+        let planes = self.trunk.as_ref().map(|_| s.unpacked_planes());
+        let (f_final, surprise) = self.compose_final_feature(&raw, planes.as_deref());
         losses.titans += surprise;
 
         let wr = s
@@ -262,7 +276,9 @@ impl TrainingEngine {
     /// at the given game `depth` (feeds the §3.4 tree-state encoding).
     pub fn inference_pass(&mut self, board: &Board, depth: usize) -> InferencePassStats {
         let f = board_to_feature(board);
-        let (f_final, _) = self.compose_final_feature(&f);
+        // The inference path keeps the stub until the board → 22-plane
+        // feature engineering (KataGo plane semantics) lands.
+        let (f_final, _) = self.compose_final_feature(&f, None);
         let wr = self.lora.win_rates().iter().sum::<f32>() / N_BRANCHES as f32;
         let fb = self.feedback(wr);
         let w = self.router.route(&f_final, &fb);
@@ -389,9 +405,14 @@ impl TrainingEngine {
         }
     }
 
-    /// Total parameters across the trainable modules.
+    /// Total parameters across the trainable modules (including the real
+    /// backbone body when loaded — it replaces the stub in the dataflow).
     pub fn total_params(&self) -> usize {
-        self.backbone.param_count()
+        let stub = match &self.trunk {
+            Some(t) => t.param_count(),
+            None => self.backbone.param_count(),
+        };
+        stub
             + self.titans.param_count()
             + self.router.param_count()
             + self.f_theta.param_count()

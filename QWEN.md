@@ -49,7 +49,8 @@ stargo/
 - **跨平台 wheel 覆盖（torch 2.15.0）**：cp315 与 cp315t 均有 manylinux x86_64 / aarch64、win_amd64、macosx arm64 wheel——同一套"3.15t + torch 2.15.0"组合可平移到 Windows 与 ARM 平台（Windows 侧无 GIL 构建同样可用）。
 
 - Rust 侧工程已建立为 **`engine/` Cargo 工程**（2026-11-22 起）：见下方"Rust 训练原型（engine/）"。按兼容优先级，目标平台顺序为 Linux x86_64 → Windows → 其他。
-- 关键衔接点（权重桥）：**v0 已完成（2026-12-05，commit be22045）**——`trainer/export_weights.py` 手写 safetensors 编码器导出三头（policy/value/score，`Linear→ReLU→Linear` 与 Rust `Mlp` 一一对应）+ 黄金测试向量；`engine/src/weights.rs` 解析并重建，前向对齐实测 max|Δ|≈5e-7（容差 1e-4·(1+|ref|)）。tensor 命名 schema：`<head>.<module_index>.<weight|bias>`（PyTorch state_dict 名，`[out,in]` 行主序）+ `golden/*` + `__metadata__`。**CNN+Swin 主干桥延后**（Rust 侧尚无主干对应物）。
+- 关键衔接点（权重桥）：**v0 已完成（2026-12-05，commit be22045）**——`trainer/export_weights.py` 手写 safetensors 编码器导出三头（policy/value/score，`Linear→ReLU→Linear` 与 Rust `Mlp` 一一对应）+ 黄金测试向量；`engine/src/weights.rs` 解析并重建，前向对齐实测 max|Δ|≈5e-7（容差 1e-4·(1+|ref|)）。tensor 命名 schema：`<head>.<module_index>.<weight|bias>`（PyTorch state_dict 名，`[out,in]` 行主序）+ `golden/*` + `__metadata__`。
+- **主干桥 v1 已完成（2026-12-12）**：`trainer/export_backbone.py` 导出 CNN+Swin 主干（**BN 折叠进 conv**——冻结模型永远 eval 模式，折叠后的模型即参考模型，黄金向量自洽）+ 黄金平面向量 + 逐层调试向量；`engine/src/backbone.rs` 手写 CNN（ResNet18 风格 stem+4 stage+GAP+head）与 Swin（patch_embed/窗口注意力/rel-pos bias/循环移位/LayerNorm/GELU，A&S 7.1.26 erf）前向 + safetensors 加载 + `--verify-backbone` 回放。**smoke 与 mini（25,398,392 参数 ≈ 论文 25.1M 尺度）均 PASS，max|Δ|≈1e-7**。引擎接线：`--backbone-weights <path>` 注入训练路径（`Sample::unpacked_planes` 解包 KataGo 位打包平面，字节内大端、点 i→位 7−i%8）；推理路径仍用桩（棋盘→22 平面特征工程未落地）。**注意**：`swin.py` 的 `SwinEncoder.forward` 有 mask 泄漏怪癖——attn_mask 跨块持久（无移位块收到前一个移位块的 mask；depth=4 时 block2 受影响，depth=2 的 smoke 不触发），Rust 侧已按参考实现原样镜像；是否修 Python 侧待用户决定。
 
 ## Rust 训练原型（engine/）
 

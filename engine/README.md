@@ -40,6 +40,7 @@ engine/src/
 ├── config.rs            # 命令行配置
 ├── rng.rs               # SplitMix64 确定性 PRNG
 ├── nn.rs                # 小线性/MLP（含手写反传+SGD）+ softmax/KL/MSE/BCE/Spearman/cosine
+├── backbone.rs          # 主干本体：CNN(ResNet18风格)+Swin 冻结前向 + safetensors 加载 + --verify-backbone 黄金回放
 ├── types.rs             # 模块间数据流类型 + extract_raw_feature（真实字段→512维 F_final 契约）+ build_tree_state（树状态向量 128 维）
 ├── go/                  # 围棋核心（真实）
 │   ├── board.rs         #   19×19 棋盘 / 361+提 着法空间 / 提子计数
@@ -112,10 +113,20 @@ engine/src/
 - **论文规格对齐（2026-12-06，跟进 776 行修订版）**：f_θ（§3.4：4 层 MLP/隐藏
   256/输入 640 = F_final(512) ⊕ 树状态(128)）、Titans（§3.2：3 层/隐藏 512）、
   元控制器（§4.5：4 层/隐藏 256，He 初始化防深栈爆炸）、规则专家自有路由头
-  （§3.5.2.2）均已按规格落实；引擎参数 114K→1.91M，40 项单测全绿（含 rng
-  溢出回归 2 项——`next_f32` 曾除 2^23 导致样本越界，已修）。主干（CNN+Swin forward）**本体**
-  仍是 Linear 桩——只对齐全局 I/O 契约（512 维 F_final），本体待 Python 侧产出
-  预训练主干检查点后实现（`train/frozen_backbone/` 目前为空）。
+  （§3.5.2.2）均已按规格落实；引擎参数 114K→1.91M，44 项单测全绿（含 rng
+  溢出回归 2 项——`next_f32` 曾除 2^23 导致样本越界，已修）。
+- **主干本体已落地（2026-12-12，主干桥 v1）**：`src/backbone.rs` 手写
+  CNN（ResNet18 风格：7×7 stem + 4 stage BasicBlock + GAP + head）与
+  Swin（patch_embed 2×2 / 窗口注意力 + rel-pos bias + 循环移位 + LayerNorm +
+  GELU）的冻结前向，权重经 `trainer/export_backbone.py`（**BN 折叠进 conv**，
+  折叠后模型即参考模型）导出 safetensors + 黄金平面向量 + 逐层调试向量；
+  `--verify-backbone` 回放 **smoke 与 mini（25,398,392 参数 ≈ 论文 25.1M）
+  均 PASS，max|Δ|≈1e-7**。训练路径经 `--backbone-weights <path>` 注入
+  （`Sample::unpacked_planes` 解包 KataGo 位打包平面）；推理路径仍用 Linear
+  桩（棋盘→22 平面特征工程未落地）。**已知怪癖**：`swin.py` 的
+  `SwinEncoder.forward` 中 attn_mask 跨块持久（无移位块会收到前一个移位块
+  的 mask，depth=4 时 block2 受影响），Rust 侧按参考实现原样镜像；是否修
+  Python 侧待用户决定。
 - 学习率默认 0.1 是为小手写网络演示学习动力学调的；全尺寸 CNN+Swin 参考实现
   会用 ~1e-3 + Adam。
 - `Mcts` 每轮从训练侧刷新 `f_θ/g_φ` 副本（原型做法）；正式版应共享同一份权重。
@@ -126,8 +137,8 @@ engine/src/
   死子判定**（需双方确认，原型由调用方传入死子列表，随机棋局默认 `&[]`）与
   完整比目法争议处理（禁着/虚着等边界规则）。
 - PyTorch 训练侧（`stargo_env315t`）与本 Rust 原型是两条独立路径；权重桥已打通
-  （v0：safetensors 三头 + 黄金向量，见上方 Phase 2 任务①），主干桥待 Rust 侧
-  主干本体落地。
+  （v0：safetensors 三头 + 黄金向量，见上方 Phase 2 任务①；v1：CNN+Swin 主干
+  本体 + BN 折叠导出 + 黄金平面回放，2026-12-12）。
 
 ## 下一阶段（Phase 2 计划）
 

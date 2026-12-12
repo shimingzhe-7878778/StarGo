@@ -35,6 +35,20 @@ pub struct Sample {
 }
 
 impl Sample {
+    /// Unpack `binary_input` (22 × 46 bytes, KataGo `packBits`: big-endian
+    /// within each byte, point i → bit 7 − i%8) into 22 × 361 float planes
+    /// (the trailing 7 padding bits per plane are dropped). NCHW order.
+    pub fn unpacked_planes(&self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(PLANES * 361);
+        for c in 0..PLANES {
+            for i in 0..361 {
+                let byte = self.binary_input[c * PLANE_BYTES + i / 8];
+                out.push(((byte >> (7 - i % 8)) & 1) as f32);
+            }
+        }
+        out
+    }
+
     /// Human-readable per-field lengths, for logging/verification.
     pub fn field_dims(&self) -> String {
         format!(

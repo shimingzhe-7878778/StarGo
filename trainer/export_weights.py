@@ -32,8 +32,9 @@ The safetensors writer is hand-rolled (struct + json) so no extra dependency
 is needed; the layout is the canonical one (u64 LE header length, space-padded
 JSON header, little-endian tensor bytes).
 
-Note: the CNN+Swin backbone is NOT exported — the Rust prototype has no
-backbone counterpart yet; that bridge lands with the Phase 2 backbone work.
+Note: this script exports the three supervised heads only. The CNN+Swin
+backbone bridge (BN-folded weights + golden plane vectors) lives in
+``export_backbone.py``.
 """
 
 from __future__ import annotations

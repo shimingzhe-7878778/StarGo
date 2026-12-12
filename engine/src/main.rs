@@ -32,6 +32,18 @@ fn main() -> Result<()> {
         std::process::exit(if ok { 0 } else { 1 });
     }
 
+    // Backbone-bridge verification mode: replay the golden plane vectors
+    // through the Rust CNN+Swin body, compare against the Python outputs.
+    if cfg.verify_backbone {
+        let path = cfg
+            .backbone_weights
+            .as_deref()
+            .context("--verify-backbone requires --backbone-weights <path>")?;
+        println!("=== backbone bridge verification ===\nfile: {path}\n");
+        let ok = stargo::backbone::verify_backbone(path)?;
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+
     // Normal training path: report (but don't yet inject) loaded weights —
     // head injection into the live dataflow awaits the Rust-side backbone.
     if let Some(p) = &cfg.weights {

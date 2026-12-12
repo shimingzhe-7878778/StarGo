@@ -23,6 +23,12 @@ pub struct Config {
     pub weights: Option<String>,
     /// Verify the weight bridge (load heads, replay the golden vector) and exit.
     pub verify_weights: bool,
+    /// Path to an exported backbone safetensors file (CNN+Swin body). When
+    /// set, the training path feeds real plane inputs through the Rust
+    /// backbone instead of the linear stub.
+    pub backbone_weights: Option<String>,
+    /// Verify the backbone bridge (replay the golden plane vectors) and exit.
+    pub verify_backbone: bool,
 }
 
 impl Default for Config {
@@ -36,6 +42,8 @@ impl Default for Config {
             simulations: 32,
             weights: None,
             verify_weights: false,
+            backbone_weights: None,
+            verify_backbone: false,
         }
     }
 }
@@ -84,6 +92,14 @@ impl Config {
                 "--verify-weights" => {
                     c.verify_weights = true;
                 }
+                "--backbone-weights" => {
+                    if let Some(v) = it.next() {
+                        c.backbone_weights = Some(v);
+                    }
+                }
+                "--verify-backbone" => {
+                    c.verify_backbone = true;
+                }
                 "--help" | "-h" => {
                     print_help();
                     std::process::exit(0);
@@ -106,5 +122,5 @@ impl Config {
 }
 
 fn print_help() {
-    println!("stargo — STARGO training-program prototype\n\nUsage:\n  stargo [OPTIONS]\n\nOptions:\n  -a, --archive <PATH>      daily .tgz self-play archive (default: data/2026-01-01npzs.tgz)\n  -n, --max-npz <N>         number of .npz to stream, 0=all (default: 4)\n  -e, --epochs <N>          training rounds (default: 5)\n      --lr <F>              learning rate for core-net SGD (default: 0.1)\n      --seed <N>            PRNG seed (default: 42)\n  -s, --simulations <N>     self-play playouts per sample (default: 32)\n  -w, --weights <PATH>      PyTorch-exported safetensors weight file (weight bridge)\n      --verify-weights      load heads from --weights, replay the golden vector, compare against Python reference outputs, then exit\n  -h, --help                show this help\n");
+    println!("stargo — STARGO training-program prototype\n\nUsage:\n  stargo [OPTIONS]\n\nOptions:\n  -a, --archive <PATH>      daily .tgz self-play archive (default: data/2026-01-01npzs.tgz)\n  -n, --max-npz <N>         number of .npz to stream, 0=all (default: 4)\n  -e, --epochs <N>          training rounds (default: 5)\n      --lr <F>              learning rate for core-net SGD (default: 0.1)\n      --seed <N>            PRNG seed (default: 42)\n  -s, --simulations <N>     self-play playouts per sample (default: 32)\n  -w, --weights <PATH>      PyTorch-exported safetensors weight file (weight bridge)\n      --verify-weights      load heads from --weights, replay the golden vector, compare against Python reference outputs, then exit\n      --backbone-weights <PATH>  exported CNN+Swin backbone safetensors (replaces the linear stub in the training path)\n      --verify-backbone     replay the golden plane vectors through the Rust backbone, then exit\n  -h, --help                show this help\n");
 }

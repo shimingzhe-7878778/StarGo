@@ -1,5 +1,6 @@
 //! The Algorithm 11 training driver.
 
+use crate::backbone::{BackboneConfig, HybridBackboneNet};
 use crate::config::Config;
 use crate::data::dataset::Dataset;
 use crate::go::game::{generate_random_game, RandomGame};
@@ -22,6 +23,18 @@ pub fn run_training(cfg: &Config) -> anyhow::Result<TrainingReport> {
     let game: RandomGame = generate_random_game(&rules, &mut gen_rng, 64);
 
     let mut engine = TrainingEngine::new(cfg.clone());
+    // Real CNN+Swin backbone body (--backbone-weights): replaces the frozen
+    // linear stub in the training path; frozen, never stepped.
+    if let Some(p) = &cfg.backbone_weights {
+        let w = crate::weights::Weights::load(p)?;
+        let bc = BackboneConfig::from_metadata(&w);
+        let trunk = HybridBackboneNet::from_weights(&w, &bc)?;
+        log::info!(
+            "trunk: loaded real CNN+Swin backbone ({} params) from {p}",
+            trunk.param_count()
+        );
+        engine.trunk = Some(trunk);
+    }
     log::info!(
         "engine: {} modules, {} params, synthetic game = {} positions",
         engine.module_count(),

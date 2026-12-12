@@ -7,6 +7,7 @@
 //! autodiff, no GPU). The data pipeline (`.tgz` -> `.npz` -> `.npy` -> typed
 //! samples) and the Go rule core are implemented for real.
 
+pub mod backbone;
 pub mod config;
 pub mod data;
 pub mod go;
