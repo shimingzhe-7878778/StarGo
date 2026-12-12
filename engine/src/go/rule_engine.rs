@@ -138,11 +138,15 @@ impl RuleEngine {
             Color::Black => nb.black_captures += captured.len() as u32,
             Color::White => nb.white_captures += captured.len() as u32,
         }
-        // Classic one-point ko: a single stone captured, and the played stone is
-        // itself a lone group with exactly two liberties.
+        // Classic one-point ko (mirrors KataGo `playMoveAssumeLegal`): exactly
+        // one stone captured, and the played stone is itself a lone group with
+        // exactly *one* liberty — that liberty is the captured point, so the
+        // opponent may not recapture there. (The previous `== 2` condition
+        // never fired on a real ko shape; found 2026-12-12 while porting the
+        // ladder search, which depends on ko semantics.)
         nb.ko_point = if captured.len() == 1 {
             let (members, libs) = Self::group_and_liberties(&nb, m);
-            if members.len() == 1 && libs.len() == 2 {
+            if members.len() == 1 && libs.len() == 1 {
                 Some(captured[0])
             } else {
                 None
@@ -242,6 +246,37 @@ mod tests {
         b.turn = Color::Black;
         let re = RuleEngine;
         assert!(!re.is_legal(&b, Board::idx(1, 1)), "suicide must be illegal");
+    }
+
+    #[test]
+    fn ko_detected_after_single_stone_capture() {
+        // Canonical one-point ko: white (1,1) sits in atari; black plays the
+        // capture point (1,2), takes the single stone, and is itself left as
+        // a lone stone with exactly one liberty — the captured point — which
+        // is therefore banned for white (the side to move next). Mirrors
+        // KataGo `playMoveAssumeLegal`'s ko rule.
+        let mut b = Board::new();
+        b.move_number = 10;
+        set(&mut b, 1, 1, Stone::White); // the capturable stone (1 liberty)
+        set(&mut b, 0, 1, Stone::Black);
+        set(&mut b, 2, 1, Stone::Black);
+        set(&mut b, 1, 0, Stone::Black);
+        // white stones adjacent to the capture point, each with spare liberties
+        set(&mut b, 0, 2, Stone::White);
+        set(&mut b, 2, 2, Stone::White);
+        set(&mut b, 1, 3, Stone::White);
+        b.turn = Color::Black;
+        let re = RuleEngine;
+        let x = Board::idx(1, 2);
+        assert!(re.is_legal(&b, x), "the ko capture must be legal for black");
+        let nb = re.apply(&b, x);
+        assert_eq!(
+            nb.ko_point,
+            Some(Board::idx(1, 1)),
+            "one-point ko must ban the captured point"
+        );
+        // White (now to move) may not recapture at the ko point.
+        assert!(!re.is_legal(&nb, Board::idx(1, 1)), "ko recapture must be illegal");
     }
 
     #[test]
