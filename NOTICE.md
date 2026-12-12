@@ -11,8 +11,15 @@ STARGO 以 MIT 许可开源（见 `LICENSE`，Copyright (c) 2026 STARGO Contribu
 - **在本项目中的使用**:
   - `data/*.tgz` 自博弈训练数据为 KataGo 兼容的 `npzs` 流式格式
     （tar.gz 内嵌 `.npz`，字段含 `binaryInputNCHWPacked`、
-    `policyTargetsNCMove`、`globalTargetsNC` 等，另有 STARGO 自定义扩展
-    `valueTargetsNCHW`、`qValueTargetsNCMove`、842 维 `scoreDistrN`）。
+    `policyTargetsNCMove`、`globalTargetsNC`、`valueTargetsNCHW`、
+    `qValueTargetsNCMove`、842 维 `scoreDistrN`——均为 KataGo 原生字段，
+    语义已逐行对照其 `cpp/dataio/trainingwrite.h` 核实）。
+  - **V7 输入平面特征工程（2026-12-12）**：`engine/src/go/features.rs` 的
+    `board_to_planes_v7` 参照 KataGo `cpp/neuralnet/nninputs.cpp` 的
+    `NNInputs::fillRowV7`（22 空间平面 + 19 全局特征的 V7 特征集，由数据
+    `globalInputNC` 19 维唯一确定）移植平面语义；梯子特征（平面 14–17，
+    `iterLadders`/`searchIsLadderCaptured`）与 superko 禁着集、pass-alive
+    面积推理未移植，偏差已在该文件头部注释中逐条声明。
   - `trainer/stargo/data/katago.py` 的平面解包、目标归一化参照 KataGo 的
     格式定义与官方加载器（见下"逐行对照"）。
   - `trainer/stargo/data/tgz.py` / `dataset.py` 的归档布局与流式读取参照

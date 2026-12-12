@@ -274,11 +274,23 @@ impl TrainingEngine {
 
     /// Inference path: exercise the search-side modules on one live position
     /// at the given game `depth` (feeds the §3.4 tree-state encoding).
-    pub fn inference_pass(&mut self, board: &Board, depth: usize) -> InferencePassStats {
+    /// `last_moves` are the moves that led to this position, newest first
+    /// (KataGo V7 planes 9–13); only used when the real backbone is loaded.
+    pub fn inference_pass(
+        &mut self,
+        board: &Board,
+        depth: usize,
+        last_moves: &[crate::go::board::Move],
+    ) -> InferencePassStats {
         let f = board_to_feature(board);
-        // The inference path keeps the stub until the board → 22-plane
-        // feature engineering (KataGo plane semantics) lands.
-        let (f_final, _) = self.compose_final_feature(&f, None);
+        // Real backbone path: decode the live board into the KataGo V7
+        // 22-plane input (go::features); the stub path keeps the coarse
+        // board_to_feature vector.
+        let planes = self
+            .trunk
+            .as_ref()
+            .map(|_| crate::go::features::board_to_planes_v7(board, last_moves));
+        let (f_final, _) = self.compose_final_feature(&f, planes.as_deref());
         let wr = self.lora.win_rates().iter().sum::<f32>() / N_BRANCHES as f32;
         let fb = self.feedback(wr);
         let w = self.router.route(&f_final, &fb);
@@ -353,7 +365,11 @@ impl TrainingEngine {
         self.mcts.refresh(&self.f_theta, &self.g_phi);
         let mut activated_total = 0usize;
         for (depth, pos) in game.positions.iter().take(8).enumerate() {
-            let stats = self.inference_pass(pos, depth);
+            // positions[depth] was reached by moves[..depth]; the V7 plane
+            // history wants them newest-first, capped at five.
+            let last_moves: Vec<crate::go::board::Move> =
+                game.moves[..depth].iter().rev().take(5).copied().collect();
+            let stats = self.inference_pass(pos, depth, &last_moves);
             activated_total += stats.activated;
         }
 
