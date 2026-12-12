@@ -275,21 +275,23 @@ impl TrainingEngine {
     /// Inference path: exercise the search-side modules on one live position
     /// at the given game `depth` (feeds the §3.4 tree-state encoding).
     /// `last_moves` are the moves that led to this position, newest first
-    /// (KataGo V7 planes 9–13); only used when the real backbone is loaded.
+    /// (KataGo V7 planes 9–13); `prev`/`prev2` are the boards one and two
+    /// plies ago (ladder planes 15/16). Both only feed the real backbone.
     pub fn inference_pass(
         &mut self,
         board: &Board,
         depth: usize,
         last_moves: &[crate::go::board::Move],
+        prev: &Board,
+        prev2: &Board,
     ) -> InferencePassStats {
         let f = board_to_feature(board);
         // Real backbone path: decode the live board into the KataGo V7
         // 22-plane input (go::features); the stub path keeps the coarse
         // board_to_feature vector.
-        let planes = self
-            .trunk
-            .as_ref()
-            .map(|_| crate::go::features::board_to_planes_v7(board, last_moves));
+        let planes = self.trunk.as_ref().map(|_| {
+            crate::go::features::board_to_planes_v7(board, last_moves, prev, prev2)
+        });
         let (f_final, _) = self.compose_final_feature(&f, planes.as_deref());
         let wr = self.lora.win_rates().iter().sum::<f32>() / N_BRANCHES as f32;
         let fb = self.feedback(wr);
@@ -369,7 +371,12 @@ impl TrainingEngine {
             // history wants them newest-first, capped at five.
             let last_moves: Vec<crate::go::board::Move> =
                 game.moves[..depth].iter().rev().take(5).copied().collect();
-            let stats = self.inference_pass(pos, depth, &last_moves);
+            // KataGo's prevBoard/prevPrevBoard for ladder planes 15/16: the
+            // boards one and two plies ago (the current board when the
+            // history is shorter).
+            let prev = if depth >= 1 { &game.positions[depth - 1] } else { pos };
+            let prev2 = if depth >= 2 { &game.positions[depth - 2] } else { prev };
+            let stats = self.inference_pass(pos, depth, &last_moves, prev, prev2);
             activated_total += stats.activated;
         }
 

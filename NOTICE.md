@@ -17,9 +17,13 @@ STARGO 以 MIT 许可开源（见 `LICENSE`，Copyright (c) 2026 STARGO Contribu
   - **V7 输入平面特征工程（2026-12-12）**：`engine/src/go/features.rs` 的
     `board_to_planes_v7` 参照 KataGo `cpp/neuralnet/nninputs.cpp` 的
     `NNInputs::fillRowV7`（22 空间平面 + 19 全局特征的 V7 特征集，由数据
-    `globalInputNC` 19 维唯一确定）移植平面语义；梯子特征（平面 14–17，
-    `iterLadders`/`searchIsLadderCaptured`）与 superko 禁着集、pass-alive
-    面积推理未移植，偏差已在该文件头部注释中逐条声明。
+    `globalInputNC` 19 维唯一确定）移植平面语义；梯子特征（平面 14–17）由
+    `engine/src/go/ladders.rs` 参照 KataGo `cpp/game/board.cpp` 的
+    `searchIsLadderCaptured` / `searchIsLadderCapturedAttackerFirst2Libs` /
+    `playMoveAssumeLegal` 及 `nninputs.cpp` 的 `iterLadders` 忠实移植
+    （增量链跟踪改为按需 flood-fill、play/undo 记录改为克隆棋盘，语义等价）；
+    superko 禁着集与 pass-alive 面积推理未移植，偏差已在 `features.rs`
+    头部注释中逐条声明。
   - `trainer/stargo/data/katago.py` 的平面解包、目标归一化参照 KataGo 的
     格式定义与官方加载器（见下"逐行对照"）。
   - `trainer/stargo/data/tgz.py` / `dataset.py` 的归档布局与流式读取参照

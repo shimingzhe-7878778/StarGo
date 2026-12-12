@@ -7,6 +7,7 @@
 pub mod board;
 pub mod features;
 pub mod game;
+pub mod ladders;
 pub mod rule_engine;
 pub mod scoring;
 pub mod zobrist;

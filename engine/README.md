@@ -45,6 +45,7 @@ engine/src/
 ├── go/                  # 围棋核心（真实）
 │   ├── board.rs         #   19×19 棋盘 / 361+提 着法空间 / 提子计数
 │   ├── features.rs      #   KataGo V7 输入平面特征工程（Board → 22×361 平面，镜像 fillRowV7）
+│   ├── ladders.rs       #   梯子搜索（镜像 board.cpp searchIsLadderCaptured 系列 + iterLadders，平面 14–17）
 │   ├── rule_engine.rs   #   合法着、落子、提子、自杀、一点劫 + 位置超劫(PositionHistory)
 │   ├── scoring.rs       #   比目(中国规则) / 计点(日本规则) + 死子 + 胜负判定
 │   ├── zobrist.rs       #   D4 规范化 Zobrist 哈希 + raw_key(位置超劫)
@@ -92,10 +93,10 @@ engine/src/
    → 融合 → d_ψ 决策 + 预算协商`。每轮开始前 MCTS 的 f_θ/g_φ
    副本从训练侧刷新；轮末规则引擎对合成棋局终局做**比目计分**并记入报告。
    **特征来源（2026-12-12 起）**：加载 `--backbone-weights` 时，局面经
-   `go::features::board_to_planes_v7`（KataGo V7 22 平面语义）解码后走真实
-   CNN+Swin 主干；未加载时保持 Linear 桩 + 粗特征。V7 移植的已知偏差
-   （梯子平面 14–17 置零、superko 禁着集与 pass-alive 面积推理未移植）
-   在 `features.rs` 头部注释逐条声明。
+   `go::features::board_to_planes_v7`（KataGo V7 22 平面语义，含
+   `go::ladders` 忠实移植的梯子搜索平面 14–17）解码后走真实 CNN+Swin
+   主干；未加载时保持 Linear 桩 + 粗特征。V7 移植的已知偏差（superko
+   禁着集与 pass-alive 面积推理未移植）在 `features.rs` 头部注释逐条声明。
 
 ## 已知简化 / 待办
 
