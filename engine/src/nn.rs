@@ -32,6 +32,23 @@ impl Linear {
         }
     }
 
+    /// He-uniform initialisation for deep stacks: the generic `new` uses a
+    /// 1/sqrt(in_dim) scale that explodes through wide hidden layers (a
+    /// 3→256→256→256→4 net reached |output| ≈ 5800, saturating every
+    /// downstream softmax). The 1/sqrt(fan_in)·sqrt(2) ReLU-aware scale keeps
+    /// activations O(1) at any depth.
+    pub fn new_he(in_dim: usize, out_dim: usize, rng: &mut Rng) -> Self {
+        let scale = (2.0 / in_dim.max(1) as f32).sqrt();
+        let w = (0..out_dim * in_dim).map(|_| rng.range_f32(-scale, scale)).collect();
+        let b = vec![0.0f32; out_dim];
+        Linear {
+            in_dim,
+            out_dim,
+            w,
+            b,
+        }
+    }
+
     pub fn forward(&self, x: &[f32]) -> Vec<f32> {
         debug_assert_eq!(x.len(), self.in_dim, "Linear dim mismatch");
         (0..self.out_dim)
@@ -93,6 +110,23 @@ impl Mlp {
             acts: Vec::new(),
             grad_w: vec![Vec::new(); n],
             grad_b: vec![Vec::new(); n],
+        }
+    }
+
+    /// Randomly initialised MLP with He-uniform layers (see [`Linear::new_he`]).
+    /// Use for deep stacks where [`Mlp::new`]'s 1/sqrt(in_dim) scale would
+    /// explode; shallow stub nets keep `new` for checkpoint-compat stability.
+    pub fn new_he(widths: &[usize], rng: &mut Rng) -> Self {
+        let mut layers = Vec::new();
+        for w in widths.windows(2) {
+            layers.push(Linear::new_he(w[0], w[1], rng));
+        }
+        let n = layers.len();
+        Mlp {
+            layers,
+            acts: Vec::new(),
+            grad_w: vec![vec![0.0; 0]; n],
+            grad_b: vec![vec![0.0; 0]; n],
         }
     }
 
@@ -198,6 +232,19 @@ impl Mlp {
         }
         for g in self.grad_b.iter_mut() {
             g.fill(0.0);
+        }
+    }
+
+    /// One outer-loop meta step (Algorithm 8 line 24): move the *last layer's
+    /// biases* along a unit direction by `lr` (sign included in `direction`).
+    /// The preference-space drift between an adapted π_task and the
+    /// initialisation is the meta-gradient's direction; only the output bias
+    /// is touched so a single bad task cannot reshape the policy's features.
+    pub fn meta_bias_step(&mut self, direction: &[f32], lr: f32) {
+        let last = self.layers.last_mut().expect("Mlp has no layers");
+        debug_assert_eq!(direction.len(), last.out_dim, "meta direction dim mismatch");
+        for (b, &d) in last.b.iter_mut().zip(direction.iter()) {
+            *b += lr * d;
         }
     }
 

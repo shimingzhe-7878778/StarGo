@@ -10,7 +10,8 @@ Frozen Backbone and Multi-Process Isolation for Computer Go*）中 STARGO 架构
 - **简化逻辑 + 真实学习动力学**：神经计算用小线性/MLP 桩代替（不建 CNN+Swin、
   不自研 autodiff 框架、不上 GPU），但核心网络（f_θ、g_φ、d_ψ、路由）实现
   **手写反向传播 + SGD**（`Mlp::forward_train`/`backward_train`/`apply_update`），
-  loss 随轮次真实下降；辅助模块（Titans、LoRA、规则专家、元控制器）保留占位
+  loss 随轮次真实下降；元控制器实现 Algorithm 8 元学习双环（内环即时反馈 RL +
+  外环初始化更新，见下）；其余辅助模块（Titans、LoRA、规则专家）保留占位
   `step`。手写反传经 **f64 有限差分**单元测试严格校验。
 - **数据交互真实**：`.tgz → .npz → .npy` 解析真实自博弈归档；围棋规则引擎
   （合法着/落子/提子/自杀/一点劫/位置超劫/比目·计点）与 D4 规范化 Zobrist
@@ -62,7 +63,7 @@ engine/src/
 │   ├── decision.rs      #   d_ψ 决策网络（+ 主动预算协商）
 │   ├── rule_expert.rs   #   规则专家合规门（自有路由头 §3.5.2.2，一票否决，离线冻结）
 │   ├── fusion.rs        #   双层加权积融合 + DFPN 覆盖（DFPN 桩）
-│   ├── meta_controller.rs#  元控制器（§4.5：4 层/隐藏 256；缓冲池 + PSI 收缩 + 熔断）
+│   ├── meta_controller.rs#  元控制器（§4.5：4 层/隐藏 256；Algorithm 8 元学习双环 + 缓冲池 + PSI 收缩 + 熔断）
 │   ├── hardware.rs      #   硬件适配器（cgroups/PSI 抽象，模拟）
 │   ├── drift.rs         #   分布漂移监测（简化 Wasserstein + 学习率缩放）
 │   └── cognition.rs     #   认知校准（冻结评估器 + L_calib）
@@ -81,8 +82,9 @@ engine/src/
    `特征(512) → backbone → Titans → LoRA → 组合 F_final → 路由权重`，然后
    f_θ/g_φ/d_ψ/路由 各自对样本标签算**真实 loss 并做真实 SGD 更新**
    （f_θ 用 KL、输入 = F_final(512) ⊕ 树状态向量(128)；g_φ 用混合 MSE、
-   d_ψ 用 MSE、路由用交叉熵对齐分支胜率）；
-   规则专家/Titans/LoRA/元控制器 保留占位 `step`。
+   d_ψ 用 MSE、路由用交叉熵对齐分支胜率）；元控制器跑 Algorithm 8 内环
+   （每样本：采样硬件任务→softmax 动作→即时反馈交叉熵更新 π_task）；
+   规则专家/Titans/LoRA 保留占位 `step`。
 2. **推理路径** `inference_pass`（合成规则引擎棋局的每个局面）：
    `局面 → 特征 → 路由 → LFCS 激活 → MCTS(f_θ 选择 + g_φ 前瞻) → 规则专家合规门
    → 融合 → d_ψ 决策 + 预算协商`。每轮开始前 MCTS 的 f_θ/g_φ
@@ -91,13 +93,19 @@ engine/src/
 ## 已知简化 / 待办
 
 - 核心网络（f_θ/g_φ/d_ψ/路由）已做真实手写反传+SGD，loss 随轮次下降；
-  辅助模块（Titans/LoRA/规则专家/元控制器/认知校准）仍是占位 `step`。g_φ 的
+  **元控制器已实现 Algorithm 8 元学习基础版**（2026-12-12）：内环=即时反馈
+  RL（每动作由自身物理后果做交叉熵强化/抑制，非累积回报策略梯度；softmax
+  采样+温度衰减保底探索），外环=适应分数驱动的 π_meta 初始化更新（偏好空间
+  漂移方向、仅动末层偏置）；缓冲池 PSI 收缩 δ=10% + 二级熔断；任务环境为
+  α 种子化的确定性代理（真 cgroups 接入时只换 `task_state`）。其余辅助模块
+  （Titans/LoRA/规则专家/认知校准）仍是占位 `step`。g_φ 的
   512 维原型特征（48 个真实字段零填充）对胜率的区分度有限，其 loss 会收敛到
   一个**特征信息地板**（非 bug，是特征表达上限）。
 - **论文规格对齐（2026-12-06，跟进 776 行修订版）**：f_θ（§3.4：4 层 MLP/隐藏
   256/输入 640 = F_final(512) ⊕ 树状态(128)）、Titans（§3.2：3 层/隐藏 512）、
-  元控制器（§4.5：4 层/隐藏 256）、规则专家自有路由头（§3.5.2.2）均已按规格
-  落实；引擎参数 114K→1.91M，27 项单测全绿。主干（CNN+Swin forward）**本体**
+  元控制器（§4.5：4 层/隐藏 256，He 初始化防深栈爆炸）、规则专家自有路由头
+  （§3.5.2.2）均已按规格落实；引擎参数 114K→1.91M，37 项单测全绿（含 rng
+  溢出回归 2 项——`next_f32` 曾除 2^23 导致样本越界，已修）。主干（CNN+Swin forward）**本体**
   仍是 Linear 桩——只对齐全局 I/O 契约（512 维 F_final），本体待 Python 侧产出
   预训练主干检查点后实现（`train/frozen_backbone/` 目前为空）。
 - 学习率默认 0.1 是为小手写网络演示学习动力学调的；全尺寸 CNN+Swin 参考实现

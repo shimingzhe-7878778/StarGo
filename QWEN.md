@@ -56,10 +56,11 @@ stargo/
 `engine/` 是论文架构的 **Rust 训练程序原型**（`cargo build` 产物即 .gitignore 预留的 `stargo`）。原则：全部模块就位、模块间/数据间交互真实接通，神经计算用"简化逻辑"（小线性/MLP 桩，不建 CNN+Swin/autodiff/GPU），但**核心网络做真实手写反传+SGD**。
 
 - **真实**：数据管线（`.tgz→.npz→.npy` 解析 7 字段）；围棋规则引擎（合法着/落子/提子/自杀/一点劫/**位置超劫**/**比目·计点计分**/提子计数）；D4 规范化 Zobrist 哈希；f_θ/g_φ/d_ψ/路由 手写反传 + 真实 loss（KL/MSE/交叉熵）随轮次下降；手写反传经 f64 有限差分单测严格校验。
-- **简化/占位**：Titans/LoRA/规则专家/元控制器/认知校准的 `step` 只计数（论文中本就离线冻结或延后）；MCTS 空壳（f_θ 选择 + g_φ 规则引擎前瞻，每轮从训练侧刷新副本）；LFCS 单线程结构演示；DFPN 覆盖桩；硬件 cgroups/PSI 模拟。
+- **简化/占位**：Titans/LoRA/规则专家/认知校准的 `step` 只计数（论文中本就离线冻结或延后）；MCTS 空壳（f_θ 选择 + g_φ 规则引擎前瞻，每轮从训练侧刷新副本）；LFCS 单线程结构演示；DFPN 覆盖桩；硬件 cgroups/PSI 模拟。
+- **元控制器元学习基础版**（2026-12-12，跟进论文 2026-12-11 修订 §3.11/Algorithm 8）：内环=即时反馈 RL（每样本采样硬件任务 α~U[0.1,0.9]→π_task 复制自 π_meta→softmax 温度衰减采样动作→交叉熵强化/抑制，非累积回报）；外环=适应分数（反馈均值×紧配额放大）驱动 π_meta 偏好空间漂移更新（仅末层偏置）；缓冲池 PSI 收缩 δ=10%+二级熔断；任务环境为 α 种子化确定性代理（真 cgroups 接入只换 `task_state`）。同轮修复两处真 bug：`rng.next_f32` 除 2^23 溢出致样本越界（α=1.0065 超出 [0.1,0.9]，加 2 项回归测试）；深层 MLP 桩初始化爆炸（3→256×3→4 前向 ~5800 饱和 softmax，新增 `Mlp::new_he` He 初始化）。
 - **两条数据流**（Algorithm 11）：训练路径消费真实 npz 特征与标签；推理路径用规则引擎生成的合成棋局驱动 MCTS→规则专家门→融合→d_ψ→LFCS，轮末规则引擎对终局比目计分入报告。
 - **论文规格对齐**（2026-12-06，跟进 776 行修订版）：f_θ = §3.4 规格（4 层 MLP/隐藏 256/输入 640 = F_final(512) ⊕ 树状态向量(128)，`build_tree_state` 归一化编码 N/平均Q/父访问/深度/子Q方差）；FEATURE_DIM 64→512（原型特征零填充对齐契约）；Titans 3 层/隐藏 512（~788K ≈ 论文 ~800K）；元控制器 4 层/隐藏 256（§4.5）；规则专家改用**自有**路由头激活 + 一票否决（§3.5.2.2，修复了用分支分数索引专家数组的越界隐患）。引擎参数 114K→1.91M。主干（CNN+Swin forward）本体仍是 Linear 桩，只对齐全局 I/O 契约。
-- 运行：`cd engine && cargo run -- --archive ../data/2026-01-01npzs.tgz --max-npz 4`（默认 5 轮、lr 0.1）；权重桥验证：`cargo run -- --verify-weights --weights ../checkpoints/stargo_heads.safetensors`（exit 0=通过）；测试：`cargo test --lib`（27 项全绿）。详见 `engine/README.md`。
+- 运行：`cd engine && cargo run -- --archive ../data/2026-01-01npzs.tgz --max-npz 4`（默认 5 轮、lr 0.1）；权重桥验证：`cargo run -- --verify-weights --weights ../checkpoints/stargo_heads.safetensors`（exit 0=通过）；测试：`cargo test --lib`（37 项全绿）。详见 `engine/README.md`。
 
 ## 数据格式（data/）
 

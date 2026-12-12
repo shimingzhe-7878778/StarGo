@@ -37,6 +37,10 @@ const N_RULE_EXPERTS: usize = 4;
 /// Feedback vector dimension for the router (short-term winrate etc.).
 const FEEDBACK_DIM: usize = 8;
 
+/// Algorithm 8 outer-loop scale: π_meta moves at this fraction of the module
+/// learning rate per closed task (meta-updates must be gentler than inner).
+const META_OUTER_LR_SCALE: f32 = 0.001;
+
 pub struct TrainingEngine {
     pub cfg: Config,
     pub rng: Rng,
@@ -195,15 +199,14 @@ impl TrainingEngine {
         // against the normalised win rates is its smooth prototype surrogate).
         losses.routing += self.router.train_forward(&f_final, &fb, &self.lora.win_rates());
 
-        // meta-controller: physical-feedback proxy.
-        losses.meta += self
-            .meta
-            .net
-            .forward(&[wr, 0.5, 0.5])
-            .iter()
-            .map(|x| x.abs())
-            .sum::<f32>()
-            * 0.01;
+        // meta-controller: Algorithm 8 inner loop — (re)sample a hardware
+        // task (an active one is closed with its outer update first), act,
+        // and consume this sample's physical feedback (win rate vs the 0.5
+        // baseline as the prototype's consequence signal).
+        self.meta.begin_task(&mut self.rng, self.cfg.learning_rate * META_OUTER_LR_SCALE);
+        let _ = self.meta.act();
+        let fb = ((wr - 0.5) * 2.0).clamp(-1.0, 1.0);
+        losses.meta += self.meta.feedback_update(fb, Self::lr_meta_inner()) * 0.01;
 
         // cognition: L_calib on (proxy) novel positions (Algorithm 9).
         let g_pred = self.g_phi.value_head.forward(&f_final)[0].tanh();
@@ -226,6 +229,13 @@ impl TrainingEngine {
         for b in self.lora.branches.iter_mut() {
             b.step(lr);
         }
+    }
+
+    /// Inner-loop learning rate for the meta-controller's immediate-feedback
+    /// updates (π_task), kept below the module lr so one bad sample cannot
+    /// overwrite the meta-initialisation's structure.
+    fn lr_meta_inner() -> f32 {
+        0.01
     }
 
     /// Inference path: exercise the search-side modules on one live position
@@ -334,8 +344,11 @@ impl TrainingEngine {
         // Phase 6: frozen-evaluator snapshot.
         self.g_phi.snapshot_frozen();
 
-        // Phase 7: meta-controller online update.
-        self.meta.update(0.5);
+        // Phase 7: Algorithm 8 line 23-24 — close the task left open by the
+        // round's samples with its accumulated feedback as the adaptation
+        // signal, meta-updating π_meta (the round's outer-loop step).
+        self.meta.end_task(self.cfg.learning_rate * META_OUTER_LR_SCALE);
+        self.meta.temperature = 1.0; // re-raise exploration for the next round
 
         let steps = self.f_theta.steps()
             + self.g_phi.steps()

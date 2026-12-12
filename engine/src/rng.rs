@@ -17,9 +17,12 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    /// Uniform float in `[0, 1)`.
+    /// Uniform float in `[0, 1)`. Takes the top 24 bits and divides by 2^24.
+    /// (The previous expression divided by `1u32 << 23` = 8_388_608, which is
+    /// smaller than the 24-bit dividend range — values up to ~2.0 escaped
+    /// [0,1) and `range_f32` could return out-of-bounds samples.)
     pub fn next_f32(&mut self) -> f32 {
-        (self.next_u64() >> 40) as f32 / (1u32 << 23) as f32
+        (self.next_u64() >> 40) as f32 / (1u32 << 24) as f32
     }
 
     /// Uniform float in `[lo, hi)`.
@@ -44,5 +47,34 @@ impl Rng {
     /// Sample one element (by value) from a non-empty slice.
     pub fn pick<T: Clone>(&mut self, items: &[T]) -> T {
         items[self.range_usize(items.len())].clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression: next_f32 must stay in [0, 1). The old expression
+    /// `(x >> 40) as f32 / (1u32 << 23) as f32` overflowed in u32 arithmetic
+    /// (1<<23 == 8388608 < 24-bit max 16777215), letting range_f32 return
+    /// values outside [lo, hi) — α 1.0065 from a [0.1, 0.9] quota sample.
+    #[test]
+    fn next_f32_in_unit_range() {
+        let mut rng = Rng::new(1);
+        for _ in 0..100_000 {
+            let v = rng.next_f32();
+            assert!((0.0..1.0).contains(&v), "next_f32 escaped [0,1): {v}");
+        }
+    }
+
+    #[test]
+    fn range_f32_respects_bounds() {
+        let mut rng = Rng::new(7);
+        for _ in 0..100_000 {
+            let v = rng.range_f32(0.1, 0.9);
+            assert!((0.1..0.9).contains(&v), "range_f32 escaped [0.1,0.9): {v}");
+            let w = rng.range_f32(-2.0, 3.5);
+            assert!((-2.0..3.5).contains(&w), "range_f32 escaped [-2.0,3.5): {w}");
+        }
     }
 }
