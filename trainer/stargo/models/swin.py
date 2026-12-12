@@ -240,8 +240,14 @@ class SwinEncoder(nn.Module):
         x = x.flatten(2).transpose(1, 2)  # (B, grid^2, dim)
         H = W = self.grid
 
-        attn_mask: Tensor | None = None
         for blk in self.blocks:
+            # Standard Swin semantics (Liu et al., 2021): the cyclic-shift
+            # mask applies only to shifted blocks; unshifted blocks have
+            # aligned windows and must attend across the whole window
+            # (mask=None). An earlier version let the mask persist across
+            # iterations, leaking a shifted block's mask into the following
+            # unshifted block — fixed 2026-12-12.
+            attn_mask = None
             if blk.shift_size > 0:
                 attn_mask = build_attn_mask(H, W, blk.window_size, blk.shift_size, x.device)
             x = blk(x, H, W, attn_mask)

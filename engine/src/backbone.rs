@@ -620,16 +620,15 @@ impl SwinEncoder {
         if let Some(m) = dbg.as_deref_mut() {
             m.insert("swin_patch".into(), seq.clone());
         }
-        // NOTE: the Python reference (`SwinEncoder.forward`) lets `attn_mask`
-        // *persist* across blocks — it is recomputed only on shifted blocks,
-        // so an unshifted block following a shifted one still receives the
-        // previous mask. The bridge mirrors the reference exactly, quirks
-        // included (passing None there diverges ~0.5 per token).
-        let mut mask: Option<Vec<f32>> = None;
+        // Standard Swin semantics (mirrors the fixed `swin.py`): the
+        // cyclic-shift mask applies only to shifted blocks; unshifted blocks
+        // attend across their whole (aligned) window with mask = None.
         for (bi, blk) in self.blocks.iter_mut().enumerate() {
-            if blk.shift > 0 {
-                mask = Some(build_attn_mask(grid, blk.window, blk.shift));
-            }
+            let mask = if blk.shift > 0 {
+                Some(build_attn_mask(grid, blk.window, blk.shift))
+            } else {
+                None
+            };
             blk.forward(&mut seq, grid, mask.as_deref(), dbg.as_deref_mut(), bi);
             if let Some(m) = dbg.as_deref_mut() {
                 m.insert(format!("swin_block{bi}"), seq.clone());

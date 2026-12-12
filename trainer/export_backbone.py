@@ -183,11 +183,10 @@ def main() -> None:
                 tensors[f"golden/dbg_swin_patch_{i}"] = (
                     list(tok.reshape(-1).shape), tok.reshape(-1).contiguous().float().numpy().tobytes())
                 H = W = sw.grid
-                # mirror SwinEncoder.forward: the mask persists across blocks
-                # (recomputed only on shifted blocks; an unshifted block after
-                # a shifted one still receives the previous mask)
-                mask = None
+                # mirror SwinEncoder.forward (fixed semantics): the shift mask
+                # applies only to shifted blocks; unshifted blocks get None.
                 for bi, blk in enumerate(sw.blocks):
+                    mask = None
                     if blk.shift_size > 0:
                         mask = build_attn_mask(H, W, blk.window_size, blk.shift_size, tok.device)
                     n1 = blk.norm1(tok)

@@ -123,10 +123,10 @@ engine/src/
   `--verify-backbone` 回放 **smoke 与 mini（25,398,392 参数 ≈ 论文 25.1M）
   均 PASS，max|Δ|≈1e-7**。训练路径经 `--backbone-weights <path>` 注入
   （`Sample::unpacked_planes` 解包 KataGo 位打包平面）；推理路径仍用 Linear
-  桩（棋盘→22 平面特征工程未落地）。**已知怪癖**：`swin.py` 的
-  `SwinEncoder.forward` 中 attn_mask 跨块持久（无移位块会收到前一个移位块
-  的 mask，depth=4 时 block2 受影响），Rust 侧按参考实现原样镜像；是否修
-  Python 侧待用户决定。
+  桩（棋盘→22 平面特征工程未落地）。**mask 泄漏已修（2026-12-12，用户决策 A）**：`swin.py` 的
+  `SwinEncoder.forward` 曾让 attn_mask 跨块持久（无移位块收到前一个移位块的
+  mask，depth=4 的 block2 受影响），已改为标准 Swin 语义（逐块重置，无移位块
+  mask=None），Rust 侧同步，双变体重导出复验 PASS。
 - 学习率默认 0.1 是为小手写网络演示学习动力学调的；全尺寸 CNN+Swin 参考实现
   会用 ~1e-3 + Adam。
 - `Mcts` 每轮从训练侧刷新 `f_θ/g_φ` 副本（原型做法）；正式版应共享同一份权重。
