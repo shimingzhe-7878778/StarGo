@@ -55,6 +55,11 @@ class TrainConfig:
     # bad batch would otherwise poison AdamW's second-moment estimate. The
     # per-window mean norm is logged as `gn=` for monitoring.
     max_grad_norm: float = 1.0
+    # Weight EMA (KataGo-style): validation and best.pt carry the EMA weights
+    # (smoother, typically better than the raw trajectory). 0 = disabled.
+    # Averaging window ≈ 1/(1-decay) steps (~10k steps ≈ 30 min at 0.9999
+    # with the full-data batch ~1740).
+    ema_decay: float = 0.9999
 
     # Hardware
     device: str = "cuda"

@@ -73,6 +73,41 @@ def _human_count(n: float) -> str:
     return f"{int(n)}"
 
 
+class ModelEMA:
+    """Exponential moving average of the *full* state_dict (params + BN buffers).
+
+    KataGo-style: validation and best.pt use the EMA weights — smoother and
+    typically better than the raw training trajectory. The model has
+    BatchNorm2d layers, so buffers (running_mean/var) must be averaged too or
+    eval-mode statistics would mismatch; non-float buffers (e.g.
+    num_batches_tracked) are copied through unchanged so strict
+    ``load_state_dict`` keeps working.
+    """
+
+    def __init__(self, model: nn.Module, decay: float):
+        self.decay = decay
+        self.shadow: dict[str, torch.Tensor] = {
+            k: v.detach().clone() for k, v in model.state_dict().items()
+        }
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        d = self.decay
+        for k, v in model.state_dict().items():
+            s = self.shadow[k]
+            if v.is_floating_point():
+                s.mul_(d).add_(v.detach(), alpha=1.0 - d)
+            else:
+                s.copy_(v)
+
+    def reinit_from(self, model: nn.Module) -> None:
+        """Reset the shadow to the model's current weights (resume from a
+        checkpoint saved without EMA state)."""
+        self.shadow = {
+            k: v.detach().clone() for k, v in model.state_dict().items()
+        }
+
+
 def train_epoch(
     model: nn.Module,
     loader: DataLoader,
@@ -82,6 +117,7 @@ def train_epoch(
     epoch: int,
     pos: Optional[dict] = None,
     resume_batches: int = 0,
+    ema: Optional[ModelEMA] = None,
 ) -> dict[str, float]:
     """One training epoch. Returns mean loss breakdown + "rate" (samples/s).
 
@@ -147,6 +183,8 @@ def train_epoch(
             cfg.max_grad_norm if cfg.max_grad_norm > 0 else float("inf"),
         )
         optimizer.step()
+        if ema is not None:
+            ema.update(model)
 
         for k in totals:
             totals[k] += breakdown[k]
@@ -173,6 +211,7 @@ def train_epoch(
                 path,
                 batches_done=done_abs,
                 best_val=(pos or {}).get("best_val", float("inf")),
+                ema=ema,
             )
             print(
                 f"  [ckpt] 已存 {path}（epoch {epoch}, 第 {done_abs} 批次, "
@@ -249,26 +288,31 @@ def save_checkpoint(
     path: Path,
     batches_done: int = 0,
     best_val: float = float("inf"),
+    ema: Optional[ModelEMA] = None,
 ) -> None:
-    """Save model + optimizer state.
+    """Save model + optimizer state (+ EMA shadow when enabled).
 
     ``batches_done`` distinguishes the two resume semantics: 0 = epoch
     ``epoch`` fully trained (resume continues at ``epoch + 1``); >0 = interrupt
     point *inside* epoch ``epoch`` after ``batches_done`` trained batches
     (resume continues at ``epoch``, replay-skipping those batches).
+
+    ``model_state_dict`` stays the raw training weights (resume path);
+    ``ema_state_dict`` carries the EMA shadow — export_weights.py prefers it,
+    and best.pt is the artifact downstream consumers load.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "epoch": epoch,
-            "batches_done": batches_done,
-            "best_val": best_val,
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
-            "config": cfg.__dict__,
-        },
-        path,
-    )
+    payload = {
+        "epoch": epoch,
+        "batches_done": batches_done,
+        "best_val": best_val,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "config": cfg.__dict__,
+    }
+    if ema is not None:
+        payload["ema_state_dict"] = ema.shadow
+    torch.save(payload, path)
 
 
 def calibrate_batch_size(
@@ -424,6 +468,18 @@ def train(
         model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay
     )
 
+    # Weight EMA (KataGo-style): shadow of the full state_dict, updated after
+    # every optimizer step; validation and best.pt use the EMA weights.
+    ema: Optional[ModelEMA] = None
+    if cfg.ema_decay > 0:
+        ema = ModelEMA(model, cfg.ema_decay)
+        print(
+            f"[ema] decay={cfg.ema_decay} enabled "
+            "(验证与 best.pt 使用 EMA 权重；窗口 ≈ "
+            f"{int(1 / (1 - cfg.ema_decay))} 步)",
+            flush=True,
+        )
+
     # Resume
     start_epoch = 0
     resume_batches = 0
@@ -432,6 +488,14 @@ def train(
         ckpt = torch.load(resume_from, map_location=device)
         model.load_state_dict(ckpt["model_state_dict"])
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        if ema is not None:
+            ema_state = ckpt.get("ema_state_dict")
+            if ema_state:
+                ema.shadow = {k: v.to(device) for k, v in ema_state.items()}
+            else:
+                # Older checkpoint without EMA: restart the shadow from the
+                # resumed weights (re-converges within ~1/(1-decay) steps).
+                ema.reinit_from(model)
         batches_done = ckpt.get("batches_done", 0)
         if batches_done > 0:
             # In-epoch interrupt point: continue the *same* epoch, skipping
@@ -469,9 +533,17 @@ def train(
                 epoch,
                 pos=pos,
                 resume_batches=resume_batches if epoch == start_epoch else 0,
+                ema=ema,
             )
             resume_batches = 0  # only the first resumed epoch skips
+            # Validate with EMA weights (swap in → eval → swap back; the
+            # in-place load keeps optimizer parameter references valid).
+            if ema is not None:
+                backup = {k: v.detach().clone() for k, v in model.state_dict().items()}
+                model.load_state_dict(ema.shadow)
             val_losses = validate(model, val_loader, device)
+            if ema is not None:
+                model.load_state_dict(backup)
             elapsed = time.time() - t0
             pos["best_val"] = best_val
 
@@ -487,11 +559,28 @@ def train(
 
             if val_losses["total"] < best_val:
                 best_val = val_losses["total"]
-                save_checkpoint(model, optimizer, epoch, cfg, Path(cfg.checkpoint_dir) / "best.pt")
+                save_checkpoint(
+                    model,
+                    optimizer,
+                    epoch,
+                    cfg,
+                    Path(cfg.checkpoint_dir) / "best.pt",
+                    ema=ema,
+                )
+                print(
+                    f"  [best] epoch {epoch}: val tot={val_losses['total']:.4f} "
+                    "→ 已存 best.pt（含 EMA 权重，导出优先用 EMA）",
+                    flush=True,
+                )
 
             if (epoch + 1) % cfg.checkpoint_interval == 0:
                 save_checkpoint(
-                    model, optimizer, epoch, cfg, Path(cfg.checkpoint_dir) / f"epoch_{epoch}.pt"
+                    model,
+                    optimizer,
+                    epoch,
+                    cfg,
+                    Path(cfg.checkpoint_dir) / f"epoch_{epoch}.pt",
+                    ema=ema,
                 )
     except KeyboardInterrupt:
         # Graceful Ctrl+C (or any KeyboardInterrupt): persist the *exact*
@@ -510,6 +599,7 @@ def train(
                 path,
                 batches_done=pos["batches_done"],
                 best_val=pos["best_val"],
+                ema=ema,
             )
             where = (
                 f"epoch {pos['epoch']} 内第 {pos['batches_done']} 批次"

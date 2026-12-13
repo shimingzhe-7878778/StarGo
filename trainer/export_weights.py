@@ -128,8 +128,19 @@ def main() -> None:
     model = STARGO(cfg)
     if args.checkpoint:
         ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-        model.load_state_dict(ckpt["model_state_dict"])
-        print(f"loaded trained weights from {args.checkpoint} (epoch {ckpt.get('epoch')})")
+        # Prefer EMA weights (KataGo-style: the moving average is the
+        # evaluation/export artifact); fall back to raw for old checkpoints.
+        if ckpt.get("ema_state_dict"):
+            model.load_state_dict(ckpt["ema_state_dict"])
+            print(
+                f"loaded EMA weights from {args.checkpoint} (epoch {ckpt.get('epoch')})"
+            )
+        else:
+            model.load_state_dict(ckpt["model_state_dict"])
+            print(
+                f"loaded trained weights from {args.checkpoint} "
+                f"(epoch {ckpt.get('epoch')}, no EMA state — raw weights)"
+            )
     model.eval()
 
     trunk_dim = cfg.feature_dim + cfg.global_dim
