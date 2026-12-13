@@ -96,6 +96,8 @@ def train_epoch(
     win = dict(totals)  # current logging window; printed as per-component means
     count = 0
     samples_done = 0
+    gn_sum = 0.0  # cumulative pre-clip grad norm (epoch mean in summary)
+    win_gn = 0.0  # grad-norm mean over the current logging window
     t_start = time.time()
     lr = get_lr(epoch, cfg)
     for param_group in optimizer.param_groups:
@@ -138,11 +140,19 @@ def train_epoch(
             cfg.w_score,
         )
         loss.backward()
+        # Clip the global grad norm (inf = no-op clip that still returns the
+        # norm, so monitoring works whether clipping is on or off).
+        gn = torch.nn.utils.clip_grad_norm_(
+            model.parameters(),
+            cfg.max_grad_norm if cfg.max_grad_norm > 0 else float("inf"),
+        )
         optimizer.step()
 
         for k in totals:
             totals[k] += breakdown[k]
             win[k] += breakdown[k]
+        gn_sum += float(gn)
+        win_gn += float(gn)
         count += 1
         samples_done += planes.shape[0]
         # Absolute trained-batch position within the epoch (count is
@@ -179,12 +189,14 @@ def train_epoch(
             print(
                 f"  epoch {epoch} batch {bpos}{pct}: "
                 f"pol={win['policy'] / w:.4f} value={win['value'] / w:.4f} "
-                f"scr={win['score'] / w:.4f} tot={win['total'] / w:.4f} | "
+                f"scr={win['score'] / w:.4f} tot={win['total'] / w:.4f} "
+                f"gn={win_gn / w:.2f} | "
                 f"{rate:.0f} samples/s, {_human_count(samples_done)} seen, {elapsed:.0f}s"
                 f"{_vram_str(device)}",
                 flush=True,
             )
             win = {k: 0.0 for k in win}
+            win_gn = 0.0
 
     # Epoch fully trained: mark pos as "epoch done" (batches_done=0) so an
     # interrupt during the *validation* pass resumes at the next epoch instead
@@ -194,6 +206,7 @@ def train_epoch(
         pos["batches_done"] = 0
     out = {k: v / max(1, count) for k, v in totals.items()}
     out["rate"] = samples_done / max(1e-6, time.time() - t_start)
+    out["gn"] = gn_sum / max(1, count)
     return out
 
 
@@ -465,7 +478,8 @@ def train(
             print(
                 f"epoch {epoch}: lr={lr:.2e} "
                 f"train[pol={train_losses['policy']:.4f} val={train_losses['value']:.4f} "
-                f"scr={train_losses['score']:.4f} tot={train_losses['total']:.4f}] "
+                f"scr={train_losses['score']:.4f} tot={train_losses['total']:.4f} "
+                f"gn={train_losses.get('gn', 0.0):.2f}] "
                 f"val[pol={val_losses['policy']:.4f} val={val_losses['value']:.4f} "
                 f"scr={val_losses['score']:.4f} tot={val_losses['total']:.4f}] "
                 f"({elapsed:.1f}s, {train_losses.get('rate', 0.0):.0f} samples/s)"

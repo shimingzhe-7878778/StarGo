@@ -51,6 +51,10 @@ class TrainConfig:
     # (Robbins-Monro); "cosine" = legacy training-log baseline (warmup + cosine).
     lr_schedule: str = "polynomial"
     seed: int = 42
+    # Global gradient-norm clip (0 = off). Insurance for multi-day runs: one
+    # bad batch would otherwise poison AdamW's second-moment estimate. The
+    # per-window mean norm is logged as `gn=` for monitoring.
+    max_grad_norm: float = 1.0
 
     # Hardware
     device: str = "cuda"

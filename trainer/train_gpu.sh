@@ -58,6 +58,7 @@ VRAM_TARGET_GB=${VRAM_TARGET_GB:-20}  # 显存目标（尽量吃满 ~20GB；实�
 MAX_BATCH=${MAX_BATCH:-0}         # auto-batch 上限（0=不限；如 512 = 换取 ~3.4 倍优化步数/epoch）
 LR=${LR:-3e-3}                    # 峰值学习率（polynomial: eta_0/(1+t)）
 CHECKPOINT_BATCHES=${CHECKPOINT_BATCHES:-500}  # epoch 内每 N 批次存一次 interrupt.pt（0=关闭）
+MAX_GRAD_NORM=${MAX_GRAD_NORM:-1.0}            # 全局梯度范数裁剪（0=关闭）
 # CPU 并行度：自动探测总核心数 - 2（留 2 核给主进程/系统；瓶颈在外接盘解压）
 WORKERS=${WORKERS:-$(( $(nproc) - 2 ))}
 RESUME=${1:-}                     # "resume" = 断点续训
@@ -88,7 +89,7 @@ if [ "$MAX_NPZ" -gt 0 ]; then
     echo "          每归档取前 $MAX_NPZ 个 npz"
 fi
 echo "验证集:   每归档最多 $VAL_MAX_NPZ 个 npz（0=不限）"
-echo "训练:     $EPOCHS epoch, batch 自动校准至 ${VRAM_TARGET_GB}GB 显存目标, lr $LR (polynomial), TF32 开启"
+echo "训练:     $EPOCHS epoch, batch 自动校准至 ${VRAM_TARGET_GB}GB 显存目标, lr $LR (polynomial), grad-clip $MAX_GRAD_NORM, TF32 开启"
 echo "CPU:      $(nproc) 核, dataloader workers $WORKERS (nproc-2)"
 echo "检查点:   $CKPT_DIR（每 $CHECKPOINT_BATCHES 批次存 interrupt.pt；Ctrl+C 存精确位置）"
 echo "日志:     $LOG_FILE（终端同步输出：每 10 batch 一行进度 + 吞吐 + 显存占用）"
@@ -145,6 +146,7 @@ PYTHON_GIL=0 "$PYTHON" -u train_stargo.py \
     --vram-target-gb "$VRAM_TARGET_GB" \
     --max-batch "$MAX_BATCH" \
     --lr "$LR" \
+    --max-grad-norm "$MAX_GRAD_NORM" \
     --warmup-epochs 0 \
     --lr-schedule polynomial \
     --num-workers "$WORKERS" \

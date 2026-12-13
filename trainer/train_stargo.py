@@ -79,6 +79,13 @@ def parse_args() -> argparse.Namespace:
         help="epoch 内每 N 个已训练批次存一次 interrupt.pt（0=关闭）。"
         "配合 Ctrl+C 精确位置保存：任何时点中断都可续训",
     )
+    p.add_argument(
+        "--max-grad-norm",
+        type=float,
+        default=1.0,
+        help="全局梯度范数裁剪（0=关闭）。多天训练的保险丝：防单个坏批次"
+        "污染 AdamW 二阶矩；日志行 gn= 为窗口平均裁剪前范数",
+    )
     p.add_argument("--log-interval", type=int, default=100)
     p.add_argument("--resume", type=str, default=None, help="断点续训的检查点路径")
     p.add_argument("--smoke", action="store_true", help="冒烟测试（tiny 模型，CPU）")
@@ -148,6 +155,7 @@ def main() -> int:
             cosine_lr_decay=not args.no_cosine,
             lr_schedule=args.lr_schedule,
             seed=args.seed,
+            max_grad_norm=args.max_grad_norm,
             device=args.device,
             num_workers=args.num_workers,
             auto_batch=args.auto_batch,
