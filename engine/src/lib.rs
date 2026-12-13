@@ -13,6 +13,7 @@ pub mod data;
 pub mod go;
 pub mod modules;
 pub mod nn;
+pub mod play;
 pub mod rng;
 pub mod search;
 pub mod training;

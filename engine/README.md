@@ -184,3 +184,66 @@ Phase 1（当前快照）已交付：全模块就位 + 真实数据管线 + 完�
 
 约定：权重导出格式定为 **safetensors**（跨语言、零拷贝、带 dtype/shape 元数据，
 契合"本地→Windows→其他"的跨平台目标）；具体 tensor 命名 schema 在任务 1 中定义。
+
+## GTP 对弈引擎（2026-12-13）——对接 GUI 下棋、检验模型
+
+训练侧导出的**完整监督核心**（CNN+Swin 主干 BN 折叠 + Titans 记忆 MLP +
+policy/value/score 三头，共 ~27.6M 参数）现在可以直接对弈：`--gtp` 模式在
+stdin/stdout 上实现标准 **GTP（Go Text Protocol）**，任何主流围棋 GUI
+（Sabaki / KaTrain / Lizzie / Q5GO）都能连接。
+
+### 模型产物（Python 侧导出）
+
+```bash
+cd trainer
+# 从训练检查点导出统一推理文件（EMA 权重优先——KataGo 同款；旧检查点自动回退 raw）
+PYTHON_GIL=0 /home/shimingzhe/stargo_env315t/bin/python export_inference.py \
+    --variant mini --checkpoint ../checkpoints/gpu_run/interrupt.pt
+# → ../checkpoints/gpu_run/stargo_inference.safetensors（~110MB，134 张量 + 黄金向量）
+```
+
+文件内含：折叠后的 `cnn.*`/`swin.*`/`gate.*`/`swin_proj.*`、`titans.net.*`、
+三头 `*_head.*`、两组黄金向量（随机 + 真实规则编码的 19 维全局特征输入及其
+Python 参考输出），metadata 记录 variant/epoch/EMA 来源/规则编码。
+
+### Rust 侧验证与运行
+
+```bash
+cd engine
+cargo build --release
+# ① 推理桥验证：黄金 (planes, globals) 向量全链路回放（exit 0 = 通过）
+./target/release/stargo --verify-inference \
+    --inference-weights ../checkpoints/gpu_run/stargo_inference.safetensors
+# ② GTP 服务器
+./target/release/stargo --gtp \
+    --inference-weights ../checkpoints/gpu_run/stargo_inference.safetensors
+```
+
+- **落子策略**：policy head 直接落子——每手一次前向（release CPU 实测
+  ~260ms/手），对合法着点取 362 维 policy logits 的 argmax。`pass` 默认被
+  抑制（弱模型早期 pass 会过早终局），除非盘上无点可下；`--allow-pass`
+  可让引擎完全尊重网络的 pass logit。
+- **每手 stderr 检验日志**：top-5 候选与概率、value 头输出（执子方视角，
+  clamp 到 [-1,1]）、推理耗时——训练检验直接看这里。
+- **支持命令**：`protocol_version` / `name` / `version` / `known_command` /
+  `list_commands` / `boardsize`(仅19) / `clear_board` / `komi` / `play` /
+  `genmove` / `undo` / `showboard` / `final_score` / `quit`。
+  `fixed_handicap` 暂不支持（让子棋请用 even games）。
+- **坐标映射**（与训练数据严格一致）：GTP 顶点列字母（跳过 I）→ x，行号 r
+  （1 = 底边）→ 内部 y = 19 − r，点索引 = y·19 + x——即 KataGo
+  `NNPos::xyToPos` 的 pos，模型看到的棋盘方向与训练平面相同。
+- **输入特征**：活棋盘 → `board_to_planes_v7`（22 空间平面，含梯子搜索）+
+  `go::globals::board_to_globals_v7`（19 维全局通道，KataGo V7 语义，规则
+  编码默认中国规则：位置超劫/自杀非法/比目法/无 tax）。已知偏差（superko
+  禁着集、pass-alive 面积推理、spight-like 终局标志）见各模块头部注释。
+- **计分**：`final_score` 用中国规则比目（面积法），无死子自动判定——
+  pass 终局时死子通常已被提净，与训练报告同一约定。
+
+### Sabaki 连接（推荐 GUI：MIT 许可、免费、专业）
+
+1. Sabaki → 引擎设置 → 添加 GTP 引擎，名称 `stargo`，命令填：
+   `/run/media/shimingzhe/Stargo/StarGo/STARGO/stargo/engine/target/release/stargo --gtp --inference-weights /run/media/shimingzhe/Stargo/StarGo/STARGO/stargo/checkpoints/gpu_run/stargo_inference.safetensors`
+2. 新建 19×19 棋盘（komi 7.5），即可与模型对弈；引擎每手的候选分布/胜率
+   估计在启动它的终端（stderr）里实时可见。
+3. 对弈完的棋局可在 Sabaki 里存 SGF；想换更新的检查点，重跑
+   `export_inference.py` 再重启引擎即可。

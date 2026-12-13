@@ -24,6 +24,18 @@ STARGO 以 MIT 许可开源（见 `LICENSE`，Copyright (c) 2026 STARGO Contribu
     （增量链跟踪改为按需 flood-fill、play/undo 记录改为克隆棋盘，语义等价）；
     superko 禁着集与 pass-alive 面积推理未移植，偏差已在 `features.rs`
     头部注释中逐条声明。
+  - **V7 全局特征与 GTP 协议（2026-12-13）**：`engine/src/go/globals.rs` 的
+    `board_to_globals_v7` 移植 KataGo `cpp/neuralnet/nninputs.cpp`
+    `fillRowV7` 尾部的 19 维全局通道语义（近五手 pass 标志、selfKomi/20、
+    劫/自杀/计点/ tax 规则编码、encore/加倍 Advantage/button、komi 奇偶
+    三角波）；`currentSelfKomi` / `passWouldEndPhase` 语义对照
+    `cpp/game/boardhistory.cpp`，GTP 顶点解析对照 `cpp/game/board.cpp`
+    `Location::tryOfString`（行号 1 = 底边 → 内部 y = 19 − 行号），
+    `engine/src/play/gtp.rs` 的响应线格式（`= text` / `? error` / 多行
+    header 形式 / id 回显）对照 `cpp/command/gtp.cpp`。全局通道的规则编码
+    与 komi 取值已用训练归档（2026-01-01/02-15/04-01/06-20/07-27）的
+    `globalInputNC` 真实值逐通道实证核对；与完整 KataGo 参考的偏差
+    （spight-like 终局、让子/平局调整项）已在模块头部注释声明。
   - `trainer/stargo/data/katago.py` 的平面解包、目标归一化参照 KataGo 的
     格式定义与官方加载器（见下"逐行对照"）。
   - `trainer/stargo/data/tgz.py` / `dataset.py` 的归档布局与流式读取参照
