@@ -62,7 +62,8 @@ stargo/
 - **两条数据流**（Algorithm 11）：训练路径消费真实 npz 特征与标签；推理路径用规则引擎生成的合成棋局驱动 MCTS→规则专家门→融合→d_ψ→LFCS，轮末规则引擎对终局比目计分入报告。
 - **f_θ §3.4 剩余规格**（2026-12-12）：γ_θ 边衰减小 MLP（Algorithm 3 line 5，输入 [depth, 子Q方差]→sigmoid，EI 手写反传 `train_decay`）+ 深度一致性损失 L_depth（Algorithm 3 line 17，λ=0.1，全 362 维 MSE + softmax Jacobian 手写梯度 `depth_consistency`）；接线在 KL SGD 步后（防 forward_train 清零梯度），原型为单聚合边/根节点占位，待完整 MCTS 树。
 - **论文规格对齐**（2026-12-06，跟进 776 行修订版）：f_θ = §3.4 规格（4 层 MLP/隐藏 256/输入 640 = F_final(512) ⊕ 树状态向量(128)，`build_tree_state` 归一化编码 N/平均Q/父访问/深度/子Q方差）；FEATURE_DIM 64→512（原型特征零填充对齐契约）；Titans 3 层/隐藏 512（~788K ≈ 论文 ~800K）；元控制器 4 层/隐藏 256（§4.5）；规则专家改用**自有**路由头激活 + 一票否决（§3.5.2.2，修复了用分支分数索引专家数组的越界隐患）。引擎参数 114K→1.91M。主干（CNN+Swin forward）本体仍是 Linear 桩，只对齐全局 I/O 契约。
-- 运行：`cd engine && cargo run -- --archive ../data/2026-01-01npzs.tgz --max-npz 4`（默认 5 轮、lr 0.1）；权重桥验证：`cargo run -- --verify-weights --weights ../checkpoints/stargo_heads.safetensors`（exit 0=通过）；测试：`cargo test --lib`（40 项全绿）。详见 `engine/README.md`。
+- 运行：`cd engine && cargo run -- --archive ../data/2026-01-01npzs.tgz --max-npz 4`（默认 5 轮、lr 0.1）；权重桥验证：`cargo run -- --verify-weights --weights ../checkpoints/stargo_heads.safetensors`（exit 0=通过）；测试：`cargo test --lib`（75 项全绿）。详见 `engine/README.md`。
+- **GTP 对弈引擎**（2026-12-13）：`trainer/export_inference.py` 从检查点（EMA 优先）导出统一推理文件（主干 BN 折叠 + Titans + 三头 + 黄金向量）；`engine/src/go/globals.rs` 移植 KataGo V7 的 19 维全局特征（语义经真实归档 `globalInputNC` 逐通道实证）；`engine/src/play/`（`mod.rs` PlayNet + `gtp.rs` GTP 服务器）实现 policy-head 直接落子的标准 GTP 对弈（`--gtp --inference-weights <path>`，`--verify-inference` 桥验证，release CPU ~260ms/手），可对接 Sabaki 等 GUI 检验模型。详见 `engine/README.md` "GTP 对弈引擎" 节。
 
 ## 数据格式（data/）
 
@@ -98,8 +99,10 @@ tar -tzf data/2026-01-01npzs.tgz | head
 
 # 只解压单个 npz（避免全量解压 879MB）
 mkdir -p /tmp/npz_probe && tar -xzf data/2026-01-01npzs.tgz \
-  '2026-01-01npzs/kata1-b28c512nbt-s12133626112-d5640204584/7EF8008BF98EAA0F837B453C347BD64A.npz' -C /tmp/npz_probe
-# 注意：-C 必须放在成员名之后（GNU tar 的 -C 只作用于其后的成员，放错会解压到当前目录）
+  -C /tmp/npz_probe \
+  '2026-01-01npzs/kata1-b28c512nbt-s12133626112-d5640204584/7EF8008BF98EAA0F837B453C347BD64A.npz'
+# 注意：-C 必须放在成员名之前（GNU tar 的 -C 只作用于其后出现的成员；
+# 2026-12-13 实测：-C 放成员名之后会静默解压到当前目录，污染仓库根）
 
 # 检查 npz 结构
 /home/shimingzhe/stargo_env315t/bin/python -c "import numpy as np; d=np.load('/tmp/npz_probe/2026-01-01npzs/kata1-b28c512nbt-s12133626112-d5640204584/7EF8008BF98EAA0F837B453C347BD64A.npz'); [print(k, d[k].shape, d[k].dtype) for k in d.files]"
