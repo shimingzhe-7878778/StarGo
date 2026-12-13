@@ -23,6 +23,8 @@
 论文 §3.2 / §4.2-4.5 定义的 **监督核心** 训练程序，用 `data/` 里的 KataGo 风格
 自博弈 `.npz` 归档训练：
 
+> **English summary**: PyTorch training side for the STARGO supervised core (paper §3.2, §4.2–4.5): CNN+Swin backbone, Titans memory MLP, and the three heads (policy KL / value MSE / score soft-CE) trained on KataGo-format self-play archives. Includes `train_stargo.py` (CLI), `train_gpu.sh` (full-data GPU launcher with auto batch calibration, EMA, gradient clipping, mid-epoch interrupt-safe checkpoints) and the safetensors exporters (`export_weights.py`, `export_backbone.py`, `export_inference.py`) that bridge weights to the Rust engine. The body below is in Chinese; see the root [`README.md`](../README.md) for the English quick start.
+
 - **主干**：ResNet18 风格 CNN 分支 + 4 层 8 头 Swin Transformer 分支，门控融合
   `α·f_cnn + (1-α)·f_swin`，输出 512 维特征（论文默认 α=0.3）。
 - **Titans 记忆**：3 层 MLP（隐藏 512，~800K 参数），残差校正。

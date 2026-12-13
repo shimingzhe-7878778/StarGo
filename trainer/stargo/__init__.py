@@ -21,7 +21,7 @@
 """STARGO Python training side.
 
 Supervised-core Expert-Iteration trainer for the STARGO architecture
-(see ``论文.txt`` at the repository root). Trains the frozen-hybrid
+(see ``PAPER.md`` at the repository root). Trains the frozen-hybrid
 backbone (ResNet18 CNN + 4-layer 8-head Swin Transformer), the Titans
 memory MLP, and the f_theta policy / g_phi value / score heads on
 KataGo-style self-play ``.npz`` archives.

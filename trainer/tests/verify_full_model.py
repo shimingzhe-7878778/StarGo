@@ -19,7 +19,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
-"""验证完整 STARGO 模型的前向与参数量。"""
+"""Verify the full STARGO model forward pass and parameter counts."""
 
 import sys
 from pathlib import Path
@@ -31,19 +31,19 @@ from stargo.models import STARGO, ModelConfig
 
 
 def main():
-    print("=== 完整模型验证 ===\n")
+    print("=== full model verification ===\n")
 
     cfg = ModelConfig()
     model = STARGO(cfg)
 
-    # 参数统计
+    # parameter counts
     params = model.param_summary()
-    print("参数量:")
+    print("parameter counts:")
     for k, v in params.items():
         print(f"  {k}: {v:,}")
 
-    # 前向验证
-    print("\n前向验证:")
+    # forward verification
+    print("\nforward verification:")
     batch_size = 2
     planes = torch.randn(batch_size, cfg.num_planes, cfg.board, cfg.board)
     global_feats = torch.randn(batch_size, cfg.global_dim)
@@ -57,13 +57,13 @@ def main():
     print(f"  value: {out['value'].shape}")
     print(f"  score_logits: {out['score_logits'].shape}")
 
-    # 检查输出范围
-    print(f"\n输出范围检查:")
+    # check output ranges
+    print(f"\noutput range check:")
     print(f"  policy_logits: [{out['policy_logits'].min():.3f}, {out['policy_logits'].max():.3f}]")
     print(f"  value: [{out['value'].min():.3f}, {out['value'].max():.3f}]")
     print(f"  score_logits: [{out['score_logits'].min():.3f}, {out['score_logits'].max():.3f}]")
 
-    print("\n✓ 完整模型验证通过")
+    print("\n[OK] full model verification passed")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# 构建产物
+# Build artifacts
 build/
 *.o
 *.so
@@ -11,34 +11,34 @@ __pycache__/
 *.pyd
 .Python
 
-# IDE配置
+# IDE configuration
 .vscode/
 .idea/
 *.swp
 *.swo
 *~
 
-# 编译数据库
+# Compilation database
 compile_commands.json
 
-# 数据归档（外接存储约 157GB，不入库；目录结构保留在磁盘即可）
-# 前导 / 锚定到仓库根，避免误伤 engine/src/data/ 等子目录
+# Self-play data archives (~157 GB on external storage; kept on disk, never committed)
+# Leading / anchors the rule to the repo root so engine/src/data/ etc. are unaffected
 /data/
 
-# 检查点（不入库；trainer/checkpoints 为冒烟测试默认输出目录）
+# Training checkpoints (trainer/checkpoints is the smoke-test default output dir)
 /checkpoints/
 /trainer/checkpoints/
 /train/
 
-# 训练日志与 TensorBoard events
+# Training logs and TensorBoard events
 /logs/
 *.log
 
-# 工具运行时状态（不入库）：.zvec-grep/ 为语义索引存储，.qwen/ 为会话配置
+# Tool runtime state: .zvec-grep/ = semantic search index store, .qwen/ = session config
 .zvec-grep/
 .qwen/
 
-# 临时文件
+# Temporary files
 *.tmp
 .DS_Store
 Thumbs.db

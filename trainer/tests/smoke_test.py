@@ -18,12 +18,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
-"""冒烟测试：数据解析 → 前向 → 反传 → loss 下降。
+"""Smoke test: data parsing -> forward -> backward -> loss descent.
 
-用 Tiny 模型（ModelConfig.smoke）+ 少量真实数据（2 归档 × 4 npz），验证整条
-监督核心训练链路在 CPU 上能跑通且 loss 随训练下降。
+Uses the tiny model (ModelConfig.smoke) plus a small slice of real data
+(2 archives x 4 npz) to verify the full supervised training path runs on CPU and the loss decreases.
 
-运行：
+Run:
     PYTHON_GIL=0 python tests/smoke_test.py
 """
 
@@ -35,7 +35,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
-# 确保能 import stargo 包
+# make sure the stargo package is importable
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from stargo.config import TrainConfig
@@ -45,10 +45,10 @@ from stargo.models import STARGO, ModelConfig
 
 
 def main() -> int:
-    print("=== STARGO 监督核心冒烟测试 ===\n")
+    print("=== STARGO supervised-core smoke test ===\n")
 
-    # 1. 数据管线
-    print("[1/5] 数据管线：build_datasets ...")
+    # 1. data pipeline
+    print("[1/5] data pipeline: build_datasets ...")
     cfg = TrainConfig.smoke()
     data_dir = Path(__file__).parent.parent.parent / "data"
     if not data_dir.exists():
@@ -66,8 +66,8 @@ def main() -> int:
         print(f"  ERROR: {e}")
         return 1
 
-    # 2. 加载几个样本
-    print("\n[2/5] 加载样本 ...")
+    # 2. load a few samples
+    print("\n[2/5] loading samples ...")
     loader = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=False)
     try:
         batch = next(iter(loader))
@@ -78,8 +78,8 @@ def main() -> int:
         print(f"  ERROR: {e}")
         return 1
 
-    # 3. 模型前向
-    print("\n[3/5] 模型前向 ...")
+    # 3. model forward
+    print("\n[3/5] model forward ...")
     model = STARGO(ModelConfig.smoke())
     print(f"  params: {sum(p.numel() for p in model.parameters()):,}")
     model.train()
@@ -91,8 +91,8 @@ def main() -> int:
         print(f"  ERROR: {e}")
         return 1
 
-    # 4. 损失计算
-    print("\n[4/5] 损失计算 ...")
+    # 4. loss computation
+    print("\n[4/5] loss computation ...")
     try:
         loss, breakdown = total_loss(
             out["policy_logits"],
@@ -109,8 +109,8 @@ def main() -> int:
         print(f"  ERROR: {e}")
         return 1
 
-    # 5. 训练几步，验证 loss 下降
-    print("\n[5/5] 训练 3 步，验证 loss 下降 ...")
+    # 5. train a few steps and verify the loss decreases
+    print("\n[5/5] training 3 steps, verifying loss descent ...")
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.learning_rate)
     losses = []
     for step in range(3):
@@ -130,10 +130,10 @@ def main() -> int:
         print(f"  step {step + 1}: loss={breakdown['total']:.4f}")
 
     if losses[-1] < losses[0]:
-        print(f"\n✓ 冒烟测试通过：loss {losses[0]:.4f} → {losses[-1]:.4f} (下降)")
+        print(f"\n[OK] smoke test passed: loss {losses[0]:.4f} -> {losses[-1]:.4f} (decreased)")
         return 0
     else:
-        print(f"\n✗ 冒烟测试失败：loss 未下降 {losses}")
+        print(f"\n[FAIL] smoke test failed: loss did not decrease {losses}")
         return 1
 
 

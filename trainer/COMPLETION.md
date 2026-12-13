@@ -22,6 +22,8 @@
 
 ## 已完成内容
 
+> **English summary (historical completion report, originally in Chinese)**: record of what was implemented when Phase 1 of the trainer was completed — KataGo-compatible data pipeline (streaming tgz → npz parsing with big-endian bit unpacking), target normalization semantics verified against KataGo `trainingwrite.h`, model definitions, losses, training loop and tests. Superseded by the root [`README.md`](../README.md) and [`PAPER.md`](../PAPER.md) for current status.
+
 ### 1. 数据管线（KataGo 兼容）
 - **流式读取**：`data/tgz.py` 从 `.tgz` 归档流式读取 `.npz` 成员（支持 `max_npz` 限制）
 - **KataGo 解包**：`data/katago.py` 实现 22×46 字节 → 22×19×19 平面的位解包（`np.unpackbits` **大端位序**——KataGo `packBits` 字节内 MSB first，与 numpy 默认 bitorder 一致；2026-12-06 对照 KataGo master 修正，原 little-endian 为 bug）

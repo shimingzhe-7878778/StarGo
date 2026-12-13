@@ -19,19 +19,19 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
-"""STARGO 监督核心训练入口。
+"""STARGO supervised-core training entry point.
 
-用法:
-    # 完整训练（GPU，所有归档，50 epoch）
+Usage:
+    # Full training (GPU, all archives, 50 epochs)
     PYTHON_GIL=0 python train_stargo.py --data-dir ../data --epochs 50
 
-    # 快速训练（限制归档数）
+    # Quick training (limit the number of archives)
     PYTHON_GIL=0 python train_stargo.py --data-dir ../data --max-files 4 --epochs 5
 
-    # 冒烟测试（CPU，tiny 模型）
+    # Smoke test (CPU, tiny model)
     PYTHON_GIL=0 python train_stargo.py --smoke
 
-    # 断点续训
+    # Resume from a checkpoint
     PYTHON_GIL=0 python train_stargo.py --resume checkpoints/best.pt
 """
 
@@ -49,26 +49,26 @@ from stargo.trainer import train
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="STARGO 监督核心训练")
-    p.add_argument("--data-dir", type=str, default="data", help="数据目录（含 *.tgz）")
-    p.add_argument("--max-files", type=int, default=0, help="最大归档数（0=全部）")
-    p.add_argument("--max-npz", type=int, default=None, help="每归档最大 .npz 数（None=全部）")
-    p.add_argument("--val-fraction", type=float, default=0.1, help="验证集比例")
+    p = argparse.ArgumentParser(description="STARGO supervised-core training")
+    p.add_argument("--data-dir", type=str, default="data", help="data directory (contains *.tgz)")
+    p.add_argument("--max-files", type=int, default=0, help="max number of archives (0 = all)")
+    p.add_argument("--max-npz", type=int, default=None, help="max .npz per archive (None = all)")
+    p.add_argument("--val-fraction", type=float, default=0.1, help="validation split fraction")
     p.add_argument(
         "--val-max-npz",
         type=int,
         default=None,
-        help="验证集每归档最大 .npz 数（None=跟随 --max-npz）。全量训练时给验证集单独设上限，"
-        "避免每 epoch 多读 ~30GB 外接盘",
+        help="max .npz per *validation* archive (None = follow --max-npz). Cap the val "
+        "set separately on full-data runs to avoid ~30GB extra external-disk reads per epoch",
     )
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--epochs", type=int, default=50)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--weight-decay", type=float, default=1e-4)
     p.add_argument("--warmup-epochs", type=int, default=5)
-    p.add_argument("--no-cosine", action="store_true", help="禁用 cosine 衰减")
+    p.add_argument("--no-cosine", action="store_true", help="disable cosine decay")
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--device", type=str, default="cuda", help="cuda 或 cpu")
+    p.add_argument("--device", type=str, default="cuda", help="cuda or cpu")
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--checkpoint-dir", type=str, default="checkpoints")
     p.add_argument("--checkpoint-interval", type=int, default=5)
@@ -76,59 +76,61 @@ def parse_args() -> argparse.Namespace:
         "--checkpoint-batches",
         type=int,
         default=500,
-        help="epoch 内每 N 个已训练批次存一次 interrupt.pt（0=关闭）。"
-        "配合 Ctrl+C 精确位置保存：任何时点中断都可续训",
+        help="save interrupt.pt every N trained batches within an epoch (0 = off). "
+        "Combined with the exact-position Ctrl+C save: any interruption is resumable",
     )
     p.add_argument(
         "--max-grad-norm",
         type=float,
         default=1.0,
-        help="全局梯度范数裁剪（0=关闭）。多天训练的保险丝：防单个坏批次"
-        "污染 AdamW 二阶矩；日志行 gn= 为窗口平均裁剪前范数",
+        help="global gradient-norm clip (0 = off). Insurance for multi-day runs: "
+        "prevents one bad batch from poisoning AdamW's second moment; the gn= log "
+        "field is the window mean of the pre-clip norm",
     )
     p.add_argument(
         "--ema-decay",
         type=float,
         default=0.9999,
-        help="权重 EMA 衰减率（0=关闭）。验证与 best.pt 使用 EMA 权重"
-        "（KataGo 同款）；窗口 ≈ 1/(1-decay) 步",
+        help="weight EMA decay rate (0 = off). Validation and best.pt carry the EMA "
+        "weights (KataGo-style); averaging window ≈ 1/(1-decay) steps",
     )
     p.add_argument("--log-interval", type=int, default=100)
-    p.add_argument("--resume", type=str, default=None, help="断点续训的检查点路径")
-    p.add_argument("--smoke", action="store_true", help="冒烟测试（tiny 模型，CPU）")
+    p.add_argument("--resume", type=str, default=None, help="checkpoint path to resume from")
+    p.add_argument("--smoke", action="store_true", help="smoke test (tiny model, CPU)")
     p.add_argument(
         "--tiny",
         action="store_true",
-        help="用 tiny 模型（ModelConfig.smoke）跑真实训练配置（CPU 可承受）",
+        help="run the real training config with the tiny model (ModelConfig.smoke; CPU-feasible)",
     )
     p.add_argument(
         "--mini",
         action="store_true",
-        help="论文尺度 ~25M 主干（ModelConfig.mini：cnn_base=88 + swin_dim=256）的真实训练最简原型",
+        help="paper-scale ~25M backbone (ModelConfig.mini: cnn_base=88 + swin_dim=256), "
+        "the minimal real-training prototype",
     )
     p.add_argument(
         "--lr-schedule",
         choices=["polynomial", "cosine"],
         default="polynomial",
-        help="polynomial = 论文 §4.1 的 eta_0/(1+t)（默认）；cosine = 旧训练日志基线（warmup+cosine）",
+        help="polynomial = paper §4.1 eta_0/(1+t) (default); cosine = legacy training-log baseline (warmup+cosine)",
     )
     p.add_argument(
         "--auto-batch",
         action="store_true",
-        help="GPU 下自动校准 batch_size 吃满显存目标（倍增探测 + 0.85 安全系数），覆盖 --batch-size",
+        help="auto-calibrate batch_size on GPU to fill the VRAM target (doubling probe + 0.85 safety factor), overriding --batch-size",
     )
     p.add_argument(
         "--vram-target-gb",
         type=float,
         default=20.0,
-        help="auto-batch 的显存目标 GiB（默认 20，实际取 min(目标, 空闲显存×0.92)）",
+        help="auto-batch VRAM target in GiB (default 20; actual = min(target, free VRAM × 0.92))",
     )
     p.add_argument(
         "--max-batch",
         type=int,
         default=0,
-        help="auto-batch 上限（0=不限）。大 batch 省显存但每 epoch 优化步数少、收敛慢；"
-        "如 512 可换 ~3.4 倍步数",
+        help="auto-batch cap (0 = unlimited). Larger batches save VRAM but take fewer "
+        "optimizer steps per epoch; e.g. 512 trades ~3.4x more steps",
     )
     return p.parse_args()
 
@@ -146,7 +148,7 @@ def main() -> int:
     if args.smoke:
         cfg = TrainConfig.smoke()
         cfg.data_dir = args.data_dir
-        print("[smoke] 使用 tiny 模型 + CPU 冒烟配置")
+        print("[smoke] using tiny model + CPU smoke config")
     else:
         cfg = TrainConfig(
             data_dir=args.data_dir,
@@ -175,17 +177,17 @@ def main() -> int:
             log_interval=args.log_interval,
         )
 
-    print(f"配置: {cfg}")
+    print(f"config: {cfg}")
     try:
         val_losses = train(cfg, resume_from=args.resume, model_cfg=model_cfg)
-        print(f"\n最终验证损失: {val_losses}")
+        print(f"\nfinal validation losses: {val_losses}")
         return 0
     except KeyboardInterrupt:
         # train() already persisted interrupt.pt when a completed epoch existed.
-        print("\n训练已中断（Ctrl+C）", file=sys.stderr)
+        print("\ntraining interrupted (Ctrl+C)", file=sys.stderr)
         return 130
     except Exception as e:
-        print(f"训练失败: {e}", file=sys.stderr)
+        print(f"training failed: {e}", file=sys.stderr)
         import traceback
 
         traceback.print_exc()

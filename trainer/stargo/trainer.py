@@ -148,7 +148,7 @@ def train_epoch(
     if resume_batches > 0:
         print(
             f"epoch {epoch}: start (lr={lr:.2e}, batch={cfg.batch_size}, "
-            f"跳过已消费 {resume_batches} 批次——重读数据中，无训练计算)",
+            f"replay-skipping {resume_batches} consumed batches — re-reading data, no training compute)",
             flush=True,
         )
     else:
@@ -214,8 +214,8 @@ def train_epoch(
                 ema=ema,
             )
             print(
-                f"  [ckpt] 已存 {path}（epoch {epoch}, 第 {done_abs} 批次, "
-                f"{_human_count(samples_done)} 样本）",
+                f"  [ckpt] saved {path} (epoch {epoch}, batch {done_abs}, "
+                f"{_human_count(samples_done)} samples)",
                 flush=True,
             )
         if cfg.log_interval > 0 and (batch_idx + 1) % cfg.log_interval == 0:
@@ -475,8 +475,8 @@ def train(
         ema = ModelEMA(model, cfg.ema_decay)
         print(
             f"[ema] decay={cfg.ema_decay} enabled "
-            "(验证与 best.pt 使用 EMA 权重；窗口 ≈ "
-            f"{int(1 / (1 - cfg.ema_decay))} 步)",
+            "(validation and best.pt use EMA weights; window ≈ "
+            f"{int(1 / (1 - cfg.ema_decay))} steps)",
             flush=True,
         )
 
@@ -569,7 +569,7 @@ def train(
                 )
                 print(
                     f"  [best] epoch {epoch}: val tot={val_losses['total']:.4f} "
-                    "→ 已存 best.pt（含 EMA 权重，导出优先用 EMA）",
+                    "→ saved best.pt (carries EMA weights; export prefers EMA)",
                     flush=True,
                 )
 
@@ -602,18 +602,18 @@ def train(
                 ema=ema,
             )
             where = (
-                f"epoch {pos['epoch']} 内第 {pos['batches_done']} 批次"
+                f"epoch {pos['epoch']} @ batch {pos['batches_done']}"
                 if pos["batches_done"] > 0
-                else f"epoch {pos['epoch']} 已完整训练（中断发生在验证阶段）"
+                else f"epoch {pos['epoch']} fully trained (interrupt hit during validation)"
             )
             print(
-                f"\n[interrupt] Ctrl+C: 已保存中断检查点 {path}（{where}，含优化器状态）\n"
-                f"  续训: --resume {path}  （或 bash trainer/train_gpu.sh resume，自动选最新检查点）",
+                f"\n[interrupt] Ctrl+C: saved interrupt checkpoint {path} ({where}, with optimizer state)\n"
+                f"  resume: --resume {path}  (or: bash trainer/train_gpu.sh resume — picks the newest checkpoint automatically)",
                 flush=True,
             )
         else:
             print(
-                "\n[interrupt] Ctrl+C: 本 epoch 尚无任何已训练批次，未保存检查点",
+                "\n[interrupt] Ctrl+C: no trained batch yet in this epoch — no checkpoint saved",
                 flush=True,
             )
         raise

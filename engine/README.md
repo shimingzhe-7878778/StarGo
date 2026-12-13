@@ -1,6 +1,8 @@
-# STARGO 训练程序原型（Rust）
+# STARGO Training-Program Prototype (Rust)
 
-论文 `../论文.txt`（*A Modular AI Game-Playing Architecture Based on Static
+> **English summary**: This is the Rust implementation of the STARGO architecture from [`../PAPER.md`](../PAPER.md). It contains the deterministic Go rule engine (legal moves, captures, ko, scoring), the KataGo-V7 input feature pipeline (22 spatial planes + 19 global features, including faithful ladder-search ports), the CNN+Swin backbone forward, hand-written backprop for the EI networks (f_θ / g_φ / d_ψ), the safetensors weight bridges verified element-wise against the Python trainer, and a standard **GTP play server** (`--gtp`) that lets any Go GUI (Sabaki, KaTrain, Lizzie, Q5GO) play against the exported model. The body of this README is in Chinese; see the root [`README.md`](../README.md) for the English quick start.
+
+论文 `../PAPER.md`（*A Modular AI Game-Playing Architecture Based on Static
 Frozen Backbone and Multi-Process Isolation for Computer Go*）中 STARGO 架构的
 **Rust 训练程序原型**。
 

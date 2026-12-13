@@ -1,4 +1,6 @@
-# NOTICE — 第三方声明
+# NOTICE — Third-Party Attributions
+
+> **English summary**: STARGO is MIT-licensed. It reads KataGo's `npzs` self-play training-data format and mirrors KataGo source semantics for the V7 input features (22 spatial planes, 19 global features), ladder capture search, and the GTP wire protocol. KataGo is MIT-licensed (© David J Wu "lightvector" and/or other authors); all ported logic was independently written by STARGO against the public format spec — no verbatim KataGo source copying. The detailed per-file attribution below is kept in Chinese; key claims are mirrored here in English.
 
 STARGO 以 MIT 许可开源（见 `LICENSE`，Copyright (c) 2026 STARGO Contributors）。
 本项目在数据格式与加载逻辑上参考了以下第三方项目，按其许可证要求保留版权声明。
@@ -52,7 +54,7 @@ STARGO 以 MIT 许可开源（见 `LICENSE`，Copyright (c) 2026 STARGO Contribu
     ground truth 做往返一致性验证。
   - 以上实现均为 STARGO 按公开格式规范独立编写，未逐字拷贝 KataGo 源码；
     相关文件头部均已附 KataGo 版权与许可声明。
-- **论文引用**: `论文.txt` 参考文献 [12]（D. J. Wu, "KataGo Go engine,"
+- **论文引用**: `PAPER.md` 参考文献 [12]（D. J. Wu, "KataGo Go engine,"
   version 1.18, 2026）。
 
 ## 其他依赖

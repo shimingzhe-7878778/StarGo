@@ -1,5 +1,7 @@
 # STARGO 项目完成状态
 
+> **English summary (historical snapshot, originally in Chinese)**: Phase-1 completion status of the project as of 2026-11-29. Kept as a historical record; several modules mentioned here (notably SG-MAS) were removed from the paper and codebase in later revisions (2026-12-05/06). See [`PAPER.md`](PAPER.md) for the authoritative specification and the root [`README.md`](README.md) for current usage.
+
 **日期**: 2026-11-29  
 **版本**: Phase 1 完成  
 **许可**: MIT
@@ -119,7 +121,7 @@ PYTHON_GIL=0 python train_stargo.py --data-dir ../data --epochs 50 --batch-size 
 - `engine/README.md`：Rust 运行时文档
 - `trainer/README.md`：Python 训练侧文档
 - `trainer/COMPLETION.md`：Python 训练侧完成总结
-- `论文.txt`：项目概念论文（架构规格，1054 行）
+- `PAPER.md`：项目概念论文（架构规格，1054 行）
 
 ## 总结
 

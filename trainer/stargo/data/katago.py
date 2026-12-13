@@ -39,7 +39,7 @@ Third-party attribution (MIT):
     https://github.com/lightvector/KataGo (see its LICENSE). STARGO's code
     is an original implementation written against the public format spec;
     KataGo's copyright and permission notice are preserved here per the MIT
-    terms. KataGo is also cited as reference [12] in 论文.txt.
+    terms. KataGo is also cited as reference [12] in PAPER.md.
 """
 
 from __future__ import annotations
