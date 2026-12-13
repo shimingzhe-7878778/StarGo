@@ -72,6 +72,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--checkpoint-dir", type=str, default="checkpoints")
     p.add_argument("--checkpoint-interval", type=int, default=5)
+    p.add_argument(
+        "--checkpoint-batches",
+        type=int,
+        default=500,
+        help="epoch 内每 N 个已训练批次存一次 interrupt.pt（0=关闭）。"
+        "配合 Ctrl+C 精确位置保存：任何时点中断都可续训",
+    )
     p.add_argument("--log-interval", type=int, default=100)
     p.add_argument("--resume", type=str, default=None, help="断点续训的检查点路径")
     p.add_argument("--smoke", action="store_true", help="冒烟测试（tiny 模型，CPU）")
@@ -148,6 +155,7 @@ def main() -> int:
             max_batch=args.max_batch,
             checkpoint_dir=args.checkpoint_dir,
             checkpoint_interval=args.checkpoint_interval,
+            checkpoint_batches=args.checkpoint_batches,
             log_interval=args.log_interval,
         )
 

@@ -80,8 +80,17 @@ def train_epoch(
     device: str,
     cfg: TrainConfig,
     epoch: int,
+    pos: Optional[dict] = None,
+    resume_batches: int = 0,
 ) -> dict[str, float]:
-    """One training epoch. Returns mean loss breakdown + "rate" (samples/s)."""
+    """One training epoch. Returns mean loss breakdown + "rate" (samples/s).
+
+    ``pos`` is a shared progress dict ({"epoch", "batches_done", "best_val"})
+    updated on every trained batch so the caller's KeyboardInterrupt handler
+    can persist the exact resume point. ``resume_batches`` skips that many
+    already-consumed batches at epoch start (resume from an in-epoch
+    interrupt checkpoint); the skip re-reads data but performs no training.
+    """
     model.train()
     totals = {"policy": 0.0, "value": 0.0, "score": 0.0, "total": 0.0}
     win = dict(totals)  # current logging window; printed as per-component means
@@ -98,8 +107,17 @@ def train_epoch(
         n_batches = len(loader)
     except TypeError:
         n_batches = 0
-    print(f"epoch {epoch}: start (lr={lr:.2e}, batch={cfg.batch_size})", flush=True)
+    if resume_batches > 0:
+        print(
+            f"epoch {epoch}: start (lr={lr:.2e}, batch={cfg.batch_size}, "
+            f"跳过已消费 {resume_batches} 批次——重读数据中，无训练计算)",
+            flush=True,
+        )
+    else:
+        print(f"epoch {epoch}: start (lr={lr:.2e}, batch={cfg.batch_size})", flush=True)
     for batch_idx, sample in enumerate(loader):
+        if resume_batches and batch_idx < resume_batches:
+            continue  # already trained before the interrupt; skip without logging
         planes = sample["input"].to(device)
         global_feats = sample["global"].to(device)
         policy_target = sample["policy_target"].to(device)
@@ -127,14 +145,39 @@ def train_epoch(
             win[k] += breakdown[k]
         count += 1
         samples_done += planes.shape[0]
+        # Absolute trained-batch position within the epoch (count is
+        # per-process; resume_batches offsets it when continuing an epoch).
+        done_abs = resume_batches + count
+        if pos is not None:
+            pos["epoch"] = epoch
+            pos["batches_done"] = done_abs
+        # Mid-epoch interrupt checkpoint: any session is resumable, not just
+        # ones that finished a whole epoch (~7.5 h on full data).
+        if cfg.checkpoint_batches > 0 and count % cfg.checkpoint_batches == 0:
+            path = Path(cfg.checkpoint_dir) / "interrupt.pt"
+            save_checkpoint(
+                model,
+                optimizer,
+                epoch,
+                cfg,
+                path,
+                batches_done=done_abs,
+                best_val=(pos or {}).get("best_val", float("inf")),
+            )
+            print(
+                f"  [ckpt] 已存 {path}（epoch {epoch}, 第 {done_abs} 批次, "
+                f"{_human_count(samples_done)} 样本）",
+                flush=True,
+            )
         if cfg.log_interval > 0 and (batch_idx + 1) % cfg.log_interval == 0:
             elapsed = time.time() - t_start
             rate = samples_done / max(1e-6, elapsed)
-            pos = f"{batch_idx + 1}/{n_batches}" if n_batches else f"{batch_idx + 1}"
+            # NB: not named `pos` — that's the shared resume-point dict.
+            bpos = f"{batch_idx + 1}/{n_batches}" if n_batches else f"{batch_idx + 1}"
             pct = f" ({100.0 * (batch_idx + 1) / n_batches:.1f}%)" if n_batches else ""
             w = min(cfg.log_interval, batch_idx + 1)
             print(
-                f"  epoch {epoch} batch {pos}{pct}: "
+                f"  epoch {epoch} batch {bpos}{pct}: "
                 f"pol={win['policy'] / w:.4f} value={win['value'] / w:.4f} "
                 f"scr={win['score'] / w:.4f} tot={win['total'] / w:.4f} | "
                 f"{rate:.0f} samples/s, {_human_count(samples_done)} seen, {elapsed:.0f}s"
@@ -143,6 +186,12 @@ def train_epoch(
             )
             win = {k: 0.0 for k in win}
 
+    # Epoch fully trained: mark pos as "epoch done" (batches_done=0) so an
+    # interrupt during the *validation* pass resumes at the next epoch instead
+    # of replay-skipping the whole epoch's data.
+    if pos is not None:
+        pos["epoch"] = epoch
+        pos["batches_done"] = 0
     out = {k: v / max(1, count) for k, v in totals.items()}
     out["rate"] = samples_done / max(1e-6, time.time() - t_start)
     return out
@@ -185,12 +234,22 @@ def save_checkpoint(
     epoch: int,
     cfg: TrainConfig,
     path: Path,
+    batches_done: int = 0,
+    best_val: float = float("inf"),
 ) -> None:
-    """Save model + optimizer state."""
+    """Save model + optimizer state.
+
+    ``batches_done`` distinguishes the two resume semantics: 0 = epoch
+    ``epoch`` fully trained (resume continues at ``epoch + 1``); >0 = interrupt
+    point *inside* epoch ``epoch`` after ``batches_done`` trained batches
+    (resume continues at ``epoch``, replay-skipping those batches).
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
             "epoch": epoch,
+            "batches_done": batches_done,
+            "best_val": best_val,
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "config": cfg.__dict__,
@@ -354,16 +413,33 @@ def train(
 
     # Resume
     start_epoch = 0
+    resume_batches = 0
+    best_val = float("inf")
     if resume_from:
         ckpt = torch.load(resume_from, map_location=device)
         model.load_state_dict(ckpt["model_state_dict"])
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-        start_epoch = ckpt["epoch"] + 1
-        print(f"resumed from epoch {start_epoch}")
+        batches_done = ckpt.get("batches_done", 0)
+        if batches_done > 0:
+            # In-epoch interrupt point: continue the *same* epoch, skipping
+            # the batches already trained (data is replay-read, not recomputed).
+            start_epoch = ckpt["epoch"]
+            resume_batches = batches_done
+        else:
+            start_epoch = ckpt["epoch"] + 1
+        best_val = ckpt.get("best_val", float("inf"))
+        if resume_batches:
+            print(
+                f"resumed from epoch {start_epoch} @ {resume_batches} batches "
+                f"(best_val={best_val:.4f})"
+            )
+        else:
+            print(f"resumed from epoch {start_epoch} (best_val={best_val:.4f})")
 
     # Training
-    best_val = float("inf")
-    last_completed = start_epoch - 1  # last epoch fully done (train + val + ckpt)
+    # pos tracks the exact resume point; updated on every trained batch inside
+    # train_epoch. Initialized to "last fully completed epoch, nothing skipped".
+    pos = {"epoch": start_epoch - 1, "batches_done": 0, "best_val": best_val}
     try:
         for epoch in range(start_epoch, cfg.epochs):
             lr = get_lr(epoch, cfg)
@@ -371,9 +447,20 @@ def train(
                 param_group["lr"] = lr
 
             t0 = time.time()
-            train_losses = train_epoch(model, train_loader, optimizer, device, cfg, epoch)
+            train_losses = train_epoch(
+                model,
+                train_loader,
+                optimizer,
+                device,
+                cfg,
+                epoch,
+                pos=pos,
+                resume_batches=resume_batches if epoch == start_epoch else 0,
+            )
+            resume_batches = 0  # only the first resumed epoch skips
             val_losses = validate(model, val_loader, device)
             elapsed = time.time() - t0
+            pos["best_val"] = best_val
 
             print(
                 f"epoch {epoch}: lr={lr:.2e} "
@@ -392,25 +479,37 @@ def train(
                 save_checkpoint(
                     model, optimizer, epoch, cfg, Path(cfg.checkpoint_dir) / f"epoch_{epoch}.pt"
                 )
-            last_completed = epoch
     except KeyboardInterrupt:
-        # Graceful Ctrl+C: persist the last *fully completed* epoch (weights +
-        # optimizer state) so `--resume` continues without redoing partial work.
-        # Mid-epoch progress is intentionally dropped — resuming mid-batch would
-        # need dataset-position tracking the streaming IterableDataset can't
-        # offer cheaply.
-        if last_completed >= 0:
-            path = Path(cfg.checkpoint_dir) / "interrupt.pt"
-            save_checkpoint(model, optimizer, last_completed, cfg, path)
+        # Graceful Ctrl+C (or any KeyboardInterrupt): persist the *exact*
+        # current position — mid-epoch batch count included — so even a short
+        # session is resumable. pos.batches_done == 0 with epoch >= 0 means
+        # the epoch's training finished (interrupt hit during validation);
+        # resume then restarts at the next epoch. epoch < 0 means nothing was
+        # trained yet in this run.
+        path = Path(cfg.checkpoint_dir) / "interrupt.pt"
+        if pos["epoch"] >= 0:
+            save_checkpoint(
+                model,
+                optimizer,
+                pos["epoch"],
+                cfg,
+                path,
+                batches_done=pos["batches_done"],
+                best_val=pos["best_val"],
+            )
+            where = (
+                f"epoch {pos['epoch']} 内第 {pos['batches_done']} 批次"
+                if pos["batches_done"] > 0
+                else f"epoch {pos['epoch']} 已完整训练（中断发生在验证阶段）"
+            )
             print(
-                f"\n[interrupt] Ctrl+C: 已保存中断检查点 {path}"
-                f"（epoch {last_completed}，含优化器状态）\n"
+                f"\n[interrupt] Ctrl+C: 已保存中断检查点 {path}（{where}，含优化器状态）\n"
                 f"  续训: --resume {path}  （或 bash trainer/train_gpu.sh resume，自动选最新检查点）",
                 flush=True,
             )
         else:
             print(
-                "\n[interrupt] Ctrl+C: 尚无可续的完整 epoch，未保存检查点",
+                "\n[interrupt] Ctrl+C: 本 epoch 尚无任何已训练批次，未保存检查点",
                 flush=True,
             )
         raise

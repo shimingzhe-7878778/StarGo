@@ -65,6 +65,12 @@ class TrainConfig:
     # Output
     checkpoint_dir: str = "checkpoints"
     checkpoint_interval: int = 5  # save every N epochs
+    # Mid-epoch interrupt checkpoint: save interrupt.pt every N *trained*
+    # batches (0 = off). Full-data epochs run for hours, so per-epoch saves
+    # alone would lose an entire session on Ctrl+C/crash; with this, any
+    # point in an epoch is resumable (resume replays-skips the consumed
+    # batches, which costs one extra data read pass over them).
+    checkpoint_batches: int = 500
     log_dir: str = "logs"
     log_interval: int = 100  # log every N batches
 

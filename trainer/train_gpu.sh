@@ -27,8 +27,11 @@
 #                                        #   interrupt.pt / epoch_N.pt / best.pt 按 mtime 取最新）
 #
 # Ctrl+C 中断: Python 侧捕获 KeyboardInterrupt → 保存 interrupt.pt
-#   （最后一个完整 epoch 的权重 + 优化器状态）→ 退出码 130；
-#   本脚本识别 130 后提示用 resume 续训，不会误报"训练失败"。
+#   （精确到 epoch 内批次位置：权重 + 优化器状态 + batches_done + best_val）
+#   → 退出码 130；本脚本识别 130 后提示用 resume 续训，不会误报"训练失败"。
+#   另有 epoch 内周期保存（CHECKPOINT_BATCHES，默认每 500 批次存一次），
+#   崩溃/断电同样可续——哪怕只训练一小时也必有可用检查点。
+#   续训时已消费批次以"重读跳过"方式回放（只读数据，不做训练计算）。
 #
 # 产出（全部按本脚本约定，勿改路径）:
 #   检查点:   checkpoints/gpu_run/best.pt + epoch_N.pt + interrupt.pt（每 epoch 落盘，可续训）
@@ -54,6 +57,7 @@ BATCH_SIZE=${BATCH_SIZE:-64}      # auto-batch 开启时仅作探测起点，最
 VRAM_TARGET_GB=${VRAM_TARGET_GB:-20}  # 显存目标（尽量吃满 ~20GB；实际取 min(目标, 空闲×0.92)）
 MAX_BATCH=${MAX_BATCH:-0}         # auto-batch 上限（0=不限；如 512 = 换取 ~3.4 倍优化步数/epoch）
 LR=${LR:-3e-3}                    # 峰值学习率（polynomial: eta_0/(1+t)）
+CHECKPOINT_BATCHES=${CHECKPOINT_BATCHES:-500}  # epoch 内每 N 批次存一次 interrupt.pt（0=关闭）
 # CPU 并行度：自动探测总核心数 - 2（留 2 核给主进程/系统；瓶颈在外接盘解压）
 WORKERS=${WORKERS:-$(( $(nproc) - 2 ))}
 RESUME=${1:-}                     # "resume" = 断点续训
@@ -86,7 +90,7 @@ fi
 echo "验证集:   每归档最多 $VAL_MAX_NPZ 个 npz（0=不限）"
 echo "训练:     $EPOCHS epoch, batch 自动校准至 ${VRAM_TARGET_GB}GB 显存目标, lr $LR (polynomial), TF32 开启"
 echo "CPU:      $(nproc) 核, dataloader workers $WORKERS (nproc-2)"
-echo "检查点:   $CKPT_DIR"
+echo "检查点:   $CKPT_DIR（每 $CHECKPOINT_BATCHES 批次存 interrupt.pt；Ctrl+C 存精确位置）"
 echo "日志:     $LOG_FILE（终端同步输出：每 10 batch 一行进度 + 吞吐 + 显存占用）"
 if [ -n "$RESUME" ] && [ "$RESUME" = "resume" ]; then
     echo "模式:     断点续训（自动选 $CKPT_DIR 下最新检查点）"
@@ -146,6 +150,7 @@ PYTHON_GIL=0 "$PYTHON" -u train_stargo.py \
     --num-workers "$WORKERS" \
     --checkpoint-dir "$CKPT_DIR" \
     --checkpoint-interval 1 \
+    --checkpoint-batches "$CHECKPOINT_BATCHES" \
     --log-interval 10 \
     "${RESUME_ARG[@]}" \
     2>&1 | tee "$LOG_FILE"
@@ -155,9 +160,9 @@ if [ "$TRAIN_STATUS" -eq 130 ]; then
     echo ""
     echo "⏹ 训练被中断（Ctrl+C）。"
     if [ -f "$CKPT_DIR/interrupt.pt" ]; then
-        echo "  已保存 interrupt.pt（最后一个完整 epoch + 优化器状态）。"
+        echo "  已保存 interrupt.pt（精确批次位置 + 优化器状态，续训自动回放跳过已训批次）。"
     else
-        echo "  尚无完整 epoch，未保存中断检查点。"
+        echo "  尚无任何已训练批次，未保存中断检查点。"
     fi
     echo "  日志已落地: $LOG_FILE"
     echo "  续训: bash trainer/train_gpu.sh resume"
