@@ -178,18 +178,25 @@ def main() -> None:
     ref_unfolded, f_final_unfolded = reference()
 
     # ---- fold BN, re-check the folding is function-preserving ----
+    # Tolerance: the same relative criterion the Rust bridge verifies with
+    # (|Δ| ≤ 1e-4·(1+|ref|) per element). An absolute bound would false-fail
+    # on large-magnitude logits where float32 folding rounding is expected.
     fold_backbone_bn(model)
     model.eval()
     ref_folded, f_final_folded = reference()
+
+    def fold_ok(got: torch.Tensor, want: torch.Tensor) -> float:
+        rel = ((got - want).abs() / (1.0 + want.abs())).max().item()
+        if rel > 1e-4:
+            raise SystemExit(f"BN folding changed the function (rel drift {rel:.3e} > 1e-4)")
+        return rel
+
     for i in range(n_golden):
+        worst = 0.0
         for key in ("policy_logits", "value", "score_logits"):
-            drift = (ref_folded[key][i] - ref_unfolded[key][i]).abs().max().item()
-            if drift > 1e-4:
-                raise SystemExit(f"BN folding changed the function ({key}[{i}] drift {drift})")
-        fd = (f_final_folded[i] - f_final_unfolded[i]).abs().max().item()
-        if fd > 1e-4:
-            raise SystemExit(f"BN folding changed f_final[{i}] (drift {fd})")
-        print(f"  golden[{i}] fold-drift: heads ≤1e-4 ✓, f_final max|Δ|={fd:.2e} ✓")
+            worst = max(worst, fold_ok(ref_folded[key][i], ref_unfolded[key][i]))
+        worst = max(worst, fold_ok(f_final_folded[i], f_final_unfolded[i]))
+        print(f"  golden[{i}] fold-drift: rel max {worst:.2e} ≤ 1e-4 ✓")
 
     # ---- collect tensors ----
     tensors: dict[str, tuple[list[int], bytes]] = {}
