@@ -277,6 +277,15 @@ def train(
     device = cfg.device if torch.cuda.is_available() or cfg.device == "cpu" else "cpu"
     print(f"device: {device}")
 
+    if device == "cuda" and torch.cuda.is_available():
+        # TF32 tensor-core path (Ampere+, e.g. RTX 5090): large matmul/conv
+        # throughput gain at negligible accuracy cost — the fp32-training
+        # analogue of KataGo's fp16 net compute.
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
+        print("[gpu] TF32 enabled (matmul + cudnn, float32 matmul precision 'high')")
+
     # Model (built before the DataLoader so VRAM auto-calibration can resize
     # the batch before workers are spawned).
     mc = model_cfg if model_cfg is not None else ModelConfig()
@@ -292,6 +301,7 @@ def train(
         val_fraction=cfg.val_fraction,
         max_files=cfg.max_files,
         max_npz=cfg.max_npz,
+        val_max_npz=cfg.val_max_npz,
     )
     # persistent_workers keeps the worker processes (and their tar/gzip
     # streams) alive across epochs — without it every epoch re-pays the full
@@ -334,32 +344,56 @@ def train(
 
     # Training
     best_val = float("inf")
-    for epoch in range(start_epoch, cfg.epochs):
-        lr = get_lr(epoch, cfg)
-        for param_group in optimizer.param_groups:
-            param_group["lr"] = lr
+    last_completed = start_epoch - 1  # last epoch fully done (train + val + ckpt)
+    try:
+        for epoch in range(start_epoch, cfg.epochs):
+            lr = get_lr(epoch, cfg)
+            for param_group in optimizer.param_groups:
+                param_group["lr"] = lr
 
-        t0 = time.time()
-        train_losses = train_epoch(model, train_loader, optimizer, device, cfg, epoch)
-        val_losses = validate(model, val_loader, device)
-        elapsed = time.time() - t0
+            t0 = time.time()
+            train_losses = train_epoch(model, train_loader, optimizer, device, cfg, epoch)
+            val_losses = validate(model, val_loader, device)
+            elapsed = time.time() - t0
 
-        print(
-            f"epoch {epoch}: lr={lr:.2e} "
-            f"train[pol={train_losses['policy']:.4f} val={train_losses['value']:.4f} "
-            f"scr={train_losses['score']:.4f} tot={train_losses['total']:.4f}] "
-            f"val[pol={val_losses['policy']:.4f} val={val_losses['value']:.4f} "
-            f"scr={val_losses['score']:.4f} tot={val_losses['total']:.4f}] "
-            f"({elapsed:.1f}s)"
-        )
-
-        if val_losses["total"] < best_val:
-            best_val = val_losses["total"]
-            save_checkpoint(model, optimizer, epoch, cfg, Path(cfg.checkpoint_dir) / "best.pt")
-
-        if (epoch + 1) % cfg.checkpoint_interval == 0:
-            save_checkpoint(
-                model, optimizer, epoch, cfg, Path(cfg.checkpoint_dir) / f"epoch_{epoch}.pt"
+            print(
+                f"epoch {epoch}: lr={lr:.2e} "
+                f"train[pol={train_losses['policy']:.4f} val={train_losses['value']:.4f} "
+                f"scr={train_losses['score']:.4f} tot={train_losses['total']:.4f}] "
+                f"val[pol={val_losses['policy']:.4f} val={val_losses['value']:.4f} "
+                f"scr={val_losses['score']:.4f} tot={val_losses['total']:.4f}] "
+                f"({elapsed:.1f}s)"
             )
+
+            if val_losses["total"] < best_val:
+                best_val = val_losses["total"]
+                save_checkpoint(model, optimizer, epoch, cfg, Path(cfg.checkpoint_dir) / "best.pt")
+
+            if (epoch + 1) % cfg.checkpoint_interval == 0:
+                save_checkpoint(
+                    model, optimizer, epoch, cfg, Path(cfg.checkpoint_dir) / f"epoch_{epoch}.pt"
+                )
+            last_completed = epoch
+    except KeyboardInterrupt:
+        # Graceful Ctrl+C: persist the last *fully completed* epoch (weights +
+        # optimizer state) so `--resume` continues without redoing partial work.
+        # Mid-epoch progress is intentionally dropped — resuming mid-batch would
+        # need dataset-position tracking the streaming IterableDataset can't
+        # offer cheaply.
+        if last_completed >= 0:
+            path = Path(cfg.checkpoint_dir) / "interrupt.pt"
+            save_checkpoint(model, optimizer, last_completed, cfg, path)
+            print(
+                f"\n[interrupt] Ctrl+C: 已保存中断检查点 {path}"
+                f"（epoch {last_completed}，含优化器状态）\n"
+                f"  续训: --resume {path}  （或 bash trainer/train_gpu.sh resume，自动选最新检查点）",
+                flush=True,
+            )
+        else:
+            print(
+                "\n[interrupt] Ctrl+C: 尚无可续的完整 epoch，未保存检查点",
+                flush=True,
+            )
+        raise
 
     return val_losses

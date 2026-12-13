@@ -225,6 +225,7 @@ def build_datasets(
     val_fraction: float = 0.1,
     max_files: int = 0,
     max_npz: Optional[int] = None,
+    val_max_npz: Optional[int] = None,
     num_planes: int = 22,
     global_dim: int = 19,
     score_dim: int = 842,
@@ -237,6 +238,9 @@ def build_datasets(
         max_files: limit the total number of archives used (0 = all). Useful for
             smoke tests on the large external storage.
         max_npz: cap on ``.npz`` members read per archive (None = all).
+        val_max_npz: cap on ``.npz`` members read per *validation* archive
+            (None = follow ``max_npz``). Lets full-data runs keep the val pass
+            cheap without throttling training.
     """
     archives = discover_archives(data_dir)
     if not archives:
@@ -255,5 +259,8 @@ def build_datasets(
     # generalisation, no local matching, nothing else. Validation stays
     # un-augmented.
     train_ds = StargoDataset(train_archives, augment=True, **common)
-    val_ds = StargoDataset(val_archives or train_archives[:1], **common)
+    val_common = dict(common)
+    if val_max_npz is not None:
+        val_common["max_npz"] = val_max_npz
+    val_ds = StargoDataset(val_archives or train_archives[:1], **val_common)
     return train_ds, val_ds

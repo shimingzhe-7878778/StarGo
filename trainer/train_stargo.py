@@ -54,6 +54,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-files", type=int, default=0, help="最大归档数（0=全部）")
     p.add_argument("--max-npz", type=int, default=None, help="每归档最大 .npz 数（None=全部）")
     p.add_argument("--val-fraction", type=float, default=0.1, help="验证集比例")
+    p.add_argument(
+        "--val-max-npz",
+        type=int,
+        default=None,
+        help="验证集每归档最大 .npz 数（None=跟随 --max-npz）。全量训练时给验证集单独设上限，"
+        "避免每 epoch 多读 ~30GB 外接盘",
+    )
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--epochs", type=int, default=50)
     p.add_argument("--lr", type=float, default=1e-3)
@@ -125,6 +132,7 @@ def main() -> int:
             max_files=args.max_files,
             max_npz=args.max_npz,
             val_fraction=args.val_fraction,
+            val_max_npz=args.val_max_npz,
             batch_size=args.batch_size,
             epochs=args.epochs,
             learning_rate=args.lr,
@@ -148,6 +156,10 @@ def main() -> int:
         val_losses = train(cfg, resume_from=args.resume, model_cfg=model_cfg)
         print(f"\n最终验证损失: {val_losses}")
         return 0
+    except KeyboardInterrupt:
+        # train() already persisted interrupt.pt when a completed epoch existed.
+        print("\n训练已中断（Ctrl+C）", file=sys.stderr)
+        return 130
     except Exception as e:
         print(f"训练失败: {e}", file=sys.stderr)
         import traceback

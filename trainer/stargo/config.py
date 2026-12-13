@@ -35,6 +35,10 @@ class TrainConfig:
     max_files: int = 0  # 0 = all archives; smoke tests use 2-4
     max_npz: Optional[int] = None  # cap .npz per archive; None = all
     val_fraction: float = 0.1
+    # Cap .npz read per *validation* archive (None = all). Full-data runs
+    # stream ~157 GB/epoch from external storage; an uncapped val pass would
+    # add ~30 GB of reads per epoch for a metric nobody acts on mid-run.
+    val_max_npz: Optional[int] = None
 
     # Optimisation (paper §4.5)
     batch_size: int = 64
