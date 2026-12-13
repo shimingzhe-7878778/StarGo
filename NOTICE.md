@@ -27,7 +27,7 @@ STARGO 以 MIT 许可开源（见 `LICENSE`，Copyright (c) 2026 STARGO Contribu
   - **V7 全局特征与 GTP 协议（2026-12-13）**：`engine/src/go/globals.rs` 的
     `board_to_globals_v7` 移植 KataGo `cpp/neuralnet/nninputs.cpp`
     `fillRowV7` 尾部的 19 维全局通道语义（近五手 pass 标志、selfKomi/20、
-    劫/自杀/计点/ tax 规则编码、encore/加倍 Advantage/button、komi 奇偶
+    劫/自杀/计点/tax 规则编码、encore/加倍 Advantage/button、komi 奇偶
     三角波）；`currentSelfKomi` / `passWouldEndPhase` 语义对照
     `cpp/game/boardhistory.cpp`，GTP 顶点解析对照 `cpp/game/board.cpp`
     `Location::tryOfString`（行号 1 = 底边 → 内部 y = 19 − 行号），
