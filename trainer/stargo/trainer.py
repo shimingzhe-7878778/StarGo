@@ -64,6 +64,15 @@ def _vram_str(device: str) -> str:
     return f" vram={alloc:.1f}/{reserved:.1f}GB"
 
 
+def _human_count(n: float) -> str:
+    """Compact sample-count formatting for progress lines (6.61M / 412.3k)."""
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return f"{int(n)}"
+
+
 def train_epoch(
     model: nn.Module,
     loader: DataLoader,
@@ -72,15 +81,23 @@ def train_epoch(
     cfg: TrainConfig,
     epoch: int,
 ) -> dict[str, float]:
-    """One training epoch. Returns mean loss breakdown."""
+    """One training epoch. Returns mean loss breakdown + "rate" (samples/s)."""
     model.train()
     totals = {"policy": 0.0, "value": 0.0, "score": 0.0, "total": 0.0}
+    win = dict(totals)  # current logging window; printed as per-component means
     count = 0
     samples_done = 0
     t_start = time.time()
     lr = get_lr(epoch, cfg)
     for param_group in optimizer.param_groups:
         param_group["lr"] = lr
+    # IterableDataset-backed loaders raise TypeError from len(): streaming
+    # archives have no computable batch total, so progress lines fall back to
+    # cumulative-sample counts instead of a meaningless "?" denominator.
+    try:
+        n_batches = len(loader)
+    except TypeError:
+        n_batches = 0
     print(f"epoch {epoch}: start (lr={lr:.2e}, batch={cfg.batch_size})", flush=True)
     for batch_idx, sample in enumerate(loader):
         planes = sample["input"].to(device)
@@ -107,26 +124,28 @@ def train_epoch(
 
         for k in totals:
             totals[k] += breakdown[k]
+            win[k] += breakdown[k]
         count += 1
         samples_done += planes.shape[0]
         if cfg.log_interval > 0 and (batch_idx + 1) % cfg.log_interval == 0:
-            # IterableDataset-backed loaders raise TypeError from len().
-            try:
-                total = len(loader)
-                pct = f" ({100.0 * (batch_idx + 1) / total:.1f}%)"
-            except TypeError:
-                total = "?"
-                pct = ""
             elapsed = time.time() - t_start
             rate = samples_done / max(1e-6, elapsed)
+            pos = f"{batch_idx + 1}/{n_batches}" if n_batches else f"{batch_idx + 1}"
+            pct = f" ({100.0 * (batch_idx + 1) / n_batches:.1f}%)" if n_batches else ""
+            w = min(cfg.log_interval, batch_idx + 1)
             print(
-                f"  epoch {epoch} batch {batch_idx + 1}/{total}{pct}: "
-                f"loss={loss.item():.4f} {rate:.0f} samples/s ({elapsed:.0f}s)"
+                f"  epoch {epoch} batch {pos}{pct}: "
+                f"pol={win['policy'] / w:.4f} value={win['value'] / w:.4f} "
+                f"scr={win['score'] / w:.4f} tot={win['total'] / w:.4f} | "
+                f"{rate:.0f} samples/s, {_human_count(samples_done)} seen, {elapsed:.0f}s"
                 f"{_vram_str(device)}",
                 flush=True,
             )
+            win = {k: 0.0 for k in win}
 
-    return {k: v / max(1, count) for k, v in totals.items()}
+    out = {k: v / max(1, count) for k, v in totals.items()}
+    out["rate"] = samples_done / max(1e-6, time.time() - t_start)
+    return out
 
 
 @torch.no_grad()
@@ -362,7 +381,7 @@ def train(
                 f"scr={train_losses['score']:.4f} tot={train_losses['total']:.4f}] "
                 f"val[pol={val_losses['policy']:.4f} val={val_losses['value']:.4f} "
                 f"scr={val_losses['score']:.4f} tot={val_losses['total']:.4f}] "
-                f"({elapsed:.1f}s)"
+                f"({elapsed:.1f}s, {train_losses.get('rate', 0.0):.0f} samples/s)"
             )
 
             if val_losses["total"] < best_val:
