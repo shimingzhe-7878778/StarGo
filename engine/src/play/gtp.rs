@@ -55,7 +55,6 @@ use anyhow::{Context, Result};
 use super::{PlayNet, PlayOutput};
 use crate::go::board::{Board, Color, Move, PASS, SIZE};
 use crate::go::features::board_to_planes_v7;
-use crate::go::globals::{board_to_globals_v7, RuleEncoding};
 use crate::go::rule_engine::RuleEngine;
 use crate::go::scoring::area_score;
 
@@ -129,8 +128,6 @@ pub struct GtpGame {
     pub over: bool,
     /// Respect the policy's pass logit as a genmove candidate.
     pub allow_pass: bool,
-    /// Ruleset encoded into the globals' rule channels.
-    pub rules: RuleEncoding,
 }
 
 impl GtpGame {
@@ -144,7 +141,6 @@ impl GtpGame {
             boards,
             over: false,
             allow_pass,
-            rules: RuleEncoding::default(),
         }
     }
 
@@ -180,18 +176,13 @@ impl GtpGame {
         }
     }
 
-    /// Build the model's full input for the current position.
-    pub fn model_input(&self) -> (Vec<f32>, Vec<f32>) {
+    /// Build the model's spatial input (22 V7 planes) for the current
+    /// position. The decoupled stack (paper §3.4) consumes planes only — the
+    /// module I/O has no globals channel; `go::globals` remains available for
+    /// the future look-ahead integration.
+    pub fn model_input(&self) -> Vec<f32> {
         let last5 = self.last_five();
-        let planes = board_to_planes_v7(&self.board, &last5, self.prev_board(), self.prev2_board());
-        let globals = board_to_globals_v7(
-            self.komi,
-            self.board.turn,
-            &last5,
-            self.board.pass_count,
-            &self.rules,
-        );
-        (planes, globals)
+        board_to_planes_v7(&self.board, &last5, self.prev_board(), self.prev2_board())
     }
 
     /// Apply a move (legality per the engine [`RuleEngine`]: suicide/occupied/
@@ -225,16 +216,22 @@ impl GtpGame {
     }
 
     /// Policy-head move choice for the current position: argmax of the policy
-    /// logits over the candidate moves (legal points; pass only when allowed
-    /// or when no point move is legal). Returns the move, the full output, and
-    /// the inference time.
+    /// d_ψ final-action logits over the candidate moves (legal points; pass
+    /// only when allowed or when no point move is legal). Returns the move,
+    /// the full module output, and the inference time.
+    ///
+    /// The tree-state vector is zero-filled: the decoupled stack was trained
+    /// with the same placeholder (the npz data carries no MCTS tree state),
+    /// so train and inference stay consistent until the runtime look-ahead
+    /// integration fills it from the live tree (paper §3.4).
     pub fn genmove(&mut self, net: &mut PlayNet) -> Result<(Move, PlayOutput, std::time::Duration)> {
         if self.over {
             anyhow::bail!("game is over");
         }
-        let (planes, globals) = self.model_input();
+        let planes = self.model_input();
+        let tree = vec![0.0f32; net.tree_state_dim];
         let t0 = Instant::now();
-        let out = net.forward(&planes, &globals).context("network forward")?;
+        let out = net.forward(&planes, &tree).context("network forward")?;
         let elapsed = t0.elapsed();
 
         let legal = RuleEngine.legal_moves(&self.board);
@@ -246,11 +243,14 @@ impl GtpGame {
         if candidates.is_empty() {
             candidates = vec![PASS];
         }
+        // The paper's decision step: d_ψ aggregates the search information and
+        // outputs the FINAL action; f_θ (priority) and g_φ (value) are logged
+        // for model inspection but do not place the move here.
         let best = *candidates
             .iter()
             .max_by(|&a, &b| {
-                out.policy[*a]
-                    .partial_cmp(&out.policy[*b])
+                out.d_psi[*a]
+                    .partial_cmp(&out.d_psi[*b])
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .context("no candidate move")?;
@@ -382,27 +382,29 @@ fn dispatch(game: &mut GtpGame, net: &mut PlayNet, cmd: &str, args: &[&str]) -> 
                 return Err(format!("not {}'s turn", if color == Color::Black { "black" } else { "white" }));
             }
             let (m, out, elapsed) = game.genmove(net).map_err(|e| e.to_string())?;
-            // stderr inspection log: top-5 policy, value, timing.
+            // stderr inspection log: d_ψ (the placing module) top-3, f_θ
+            // (search priority) top-3, g_φ value, timing.
             let legal: Vec<Move> = RuleEngine
                 .legal_moves(&game.board)
                 .into_iter()
                 .filter(|&x| game.allow_pass || x != PASS)
                 .collect();
-            let top = out.policy_top(&legal, 5);
-            let mut info = format!(
-                "[genmove {} move#{}] top: {}",
-                format_vertex(m),
-                game.moves.len() + 1,
-                top.iter()
+            let fmt_top = |logits: &[f32]| -> String {
+                PlayOutput::top(logits, &legal, 3)
+                    .iter()
                     .map(|&(mv, p)| format!("{} {:.3}", format_vertex(mv), p))
                     .collect::<Vec<_>>()
                     .join(" ")
-            );
-            info.push_str(&format!(
-                " | value {:.3} (side to move) | {:.0}ms",
-                out.value.clamp(-1.0, 1.0),
+            };
+            let info = format!(
+                "[genmove {} move#{}] d_psi: {} | f_theta: {} | g_phi {:.3} (side to move) | {:.0}ms",
+                format_vertex(m),
+                game.moves.len() + 1,
+                fmt_top(&out.d_psi),
+                fmt_top(&out.f_theta),
+                out.g_phi.clamp(-1.0, 1.0),
                 elapsed.as_secs_f64() * 1e3
-            ));
+            );
             eprintln!("{info}");
             game.play(m).map_err(|e| e)?;
             Ok(format_vertex(m))
@@ -574,18 +576,14 @@ mod tests {
     }
 
     #[test]
-    fn globals_and_planes_use_history() {
+    fn planes_use_history() {
         let mut g = GtpGame::new(7.5, false);
         let d4 = parse_vertex("D4").unwrap();
         g.play(d4).unwrap(); // black
         g.play(PASS).unwrap(); // white passes → history (newest first) = [PASS, D4]
-        let (planes, globals) = g.model_input();
-        assert_eq!(globals[0], 1.0, "the newest move was a pass");
-        assert_eq!(globals[1], 0.0, "D4 was not a pass");
-        assert_eq!(globals[14], 1.0, "black to move after a white pass → pass would end the phase");
-        assert_eq!(globals[5], -0.375, "black to move, komi 7.5");
-        // Planes: the pass occupies age-slot 0 (no spatial mark); D4 marks
-        // plane 10 (age-slot 1) at its point.
+        let planes = g.model_input();
+        // The pass occupies age-slot 0 (no spatial mark); D4 marks plane 10
+        // (age-slot 1) at its point.
         assert_eq!(planes[10 * POINTS + d4], 1.0, "D4 must mark plane 10");
         assert_eq!(planes[9 * POINTS + d4], 0.0, "the pass must not mark plane 9");
     }
@@ -593,10 +591,8 @@ mod tests {
     #[test]
     fn model_input_dimensions() {
         let mut g = GtpGame::new(7.5, false);
-        let (planes, globals) = g.model_input();
+        let planes = g.model_input();
         assert_eq!(planes.len(), 22 * POINTS);
-        assert_eq!(globals.len(), 19);
-        assert_eq!(globals[5], -0.375, "fresh board, black to move, komi 7.5");
     }
 
     #[test]

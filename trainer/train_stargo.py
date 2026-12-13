@@ -96,6 +96,31 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--log-interval", type=int, default=100)
     p.add_argument("--resume", type=str, default=None, help="checkpoint path to resume from")
+    # ---- decoupled stage (paper §4.3) ----
+    p.add_argument(
+        "--stage",
+        choices=["joint", "modules"],
+        default="joint",
+        help="'joint' = Pipeline-1 warmup (backbone+Titans+heads as one model); "
+        "'modules' = decoupled stage: freeze the trunk from --modules-from and train "
+        "f_θ / g_φ / style+proxy / d_ψ through four independent EI pipelines "
+        "(gradient-level isolation)",
+    )
+    p.add_argument(
+        "--modules-from",
+        type=str,
+        default=None,
+        help="joint checkpoint providing the frozen backbone+Titans trunk (required with --stage modules)",
+    )
+    p.add_argument(
+        "--gphi-snapshot",
+        type=str,
+        default=None,
+        help="frozen g_φ snapshot (modules checkpoint) for the L_frozen stabilizer term (§3.4.2); "
+        "disabled until a converged g_φ exists",
+    )
+    p.add_argument("--lambda-frozen", type=float, default=0.5, help="g_φ stabilizer weight (<1 by spec)")
+    p.add_argument("--lambda-anchor", type=float, default=2.5, help="g_φ soft-anchor weight (paper range 2.0-3.0)")
     p.add_argument("--smoke", action="store_true", help="smoke test (tiny model, CPU)")
     p.add_argument(
         "--tiny",
@@ -175,6 +200,11 @@ def main() -> int:
             checkpoint_interval=args.checkpoint_interval,
             checkpoint_batches=args.checkpoint_batches,
             log_interval=args.log_interval,
+            stage=args.stage,
+            modules_from=args.modules_from,
+            gphi_snapshot=args.gphi_snapshot,
+            lambda_frozen=args.lambda_frozen,
+            lambda_anchor=args.lambda_anchor,
         )
 
     print(f"config: {cfg}")

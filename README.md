@@ -57,12 +57,21 @@ checkpoints mid-epoch (Ctrl+C or crash safe).
 
 ### Play against the model (Rust / GTP)
 
-Export the trained core to a single safetensors file, then run the GTP
-server and connect any standard GUI (Sabaki, KaTrain, Lizzie, Q5GO):
+Two-stage workflow (paper §4.3): the `joint` warmup trains backbone+Titans
+(Pipeline 1); the `modules` stage freezes that trunk and trains the decoupled
+f_θ / g_φ / StyleEncoder+OpponentProxy / d_ψ pipelines with isolated
+gradients. Then export and play:
 
 ```bash
 cd trainer
-python export_inference.py --variant mini --checkpoint ../checkpoints/gpu_run/interrupt.pt
+# stage 2: decoupled module pipelines on top of the joint checkpoint
+PYTHON_GIL=0 python train_stargo.py --mini --stage modules \
+    --modules-from ../checkpoints/gpu_run/best.pt \
+    --data-dir ../data --checkpoint-dir ../checkpoints/gpu_run --epochs 1
+# export the unified decoupled-v2 inference file (EMA weights preferred)
+PYTHON_GIL=0 python export_inference.py --variant mini \
+    --joint ../checkpoints/gpu_run/best.pt \
+    --modules ../checkpoints/gpu_run/best_modules.pt
 cd ../engine
 cargo run --release -- --verify-inference \
     --inference-weights ../checkpoints/gpu_run/stargo_inference.safetensors   # bridge check
@@ -70,10 +79,10 @@ cargo run --release -- --gtp \
     --inference-weights ../checkpoints/gpu_run/stargo_inference.safetensors   # GTP server
 ```
 
-Move selection is policy-head direct (one forward per move, ~0.26 s on CPU);
-per-move top-5 candidates and the value estimate are logged to stderr.
-See [`engine/README.md`](engine/README.md) for details (Chinese with English
-usage sections).
+Move selection is d_ψ-direct (the paper's decision step; one forward per move,
+~0.26 s on CPU for the mini model); per-move d_ψ/f_θ top candidates and the
+g_φ value estimate are logged to stderr. See [`engine/README.md`](engine/README.md)
+for details (Chinese with English summaries).
 
 ### Tests
 

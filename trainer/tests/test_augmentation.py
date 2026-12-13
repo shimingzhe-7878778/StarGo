@@ -74,10 +74,18 @@ def _make_sample() -> dict:
     dist = np.zeros(MOVES, np.float32)
     dist[0] = 0.7  # policy mass on move 0 (row 0, col 0)
     dist[MOVES - 1] = 0.3  # pass element — must stay untouched by symmetries
+    dist_next = np.zeros(MOVES, np.float32)
+    dist_next[1] = 0.6  # C1 (next-turn) mass on move 1 — transformed identically
+    dist_next[MOVES - 1] = 0.4
     return {
         "input": torch.from_numpy(planes),
         "policy_target": torch.from_numpy(dist),
+        # decoupled-stage label (opponent-proxy pre-training); same 362-move
+        # space, so D4 augmentation must transform it exactly like C0.
+        "policy_target_next": torch.from_numpy(dist_next),
         "value_target": torch.tensor(0.42),
+        "anchor_target": torch.tensor(0.1),
+        "anchor_mask": torch.tensor(1.0),
         "score_target": torch.full((842,), 1.0 / 842),
         "global": torch.arange(19, dtype=torch.float32),
     }
@@ -94,10 +102,15 @@ def test_horizontal_mirror() -> None:
     d = out["policy_target"].numpy()
     assert abs(d[BOARD - 1] - 0.7) < 1e-6  # move 0 -> move 18
     assert d[0] == 0.0 and abs(d[MOVES - 1] - 0.3) < 1e-6
+    # C1 (next-turn) target transforms identically: move 1 = (row 0, col 1)
+    # mirrors to (row 0, col 17) = index BOARD-2; the pass element stays.
+    dn = out["policy_target_next"].numpy()
+    assert abs(dn[BOARD - 2] - 0.6) < 1e-6 and abs(dn[MOVES - 1] - 0.4) < 1e-6
+    assert dn[1] == 0.0, "original C1 position must be empty after the mirror"
     assert abs(out["value_target"].item() - v0.item()) < 1e-6
     assert torch.equal(out["global"], g0)
     assert torch.equal(out["score_target"], st0)
-    print("✓ horizontal mirror (k=0, flip=1): planes + policy consistent")
+    print("✓ horizontal mirror (k=0, flip=1): planes + policy(C0+C1) consistent")
 
 
 def test_rotations() -> None:

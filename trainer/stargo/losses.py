@@ -20,13 +20,21 @@
 
 """Loss functions for the supervised core (paper §4.2, §4.3).
 
-Three heads, each with a real loss computed against the self-play targets:
-  - f_theta policy head : KL(target || predicted) over the 362 move distribution
-  - g_phi   value head  : MSE(scalar value, target value)
-  - score head          : cross-entropy over the 842 score-class distribution
+Joint (warmup) stage — three heads against the self-play targets:
+  - policy head : KL(target || predicted) over the 362 move distribution
+  - value head  : MSE(scalar value, target value)
+  - score head  : cross-entropy over the 842 score-class distribution
 
-The total loss is the weighted sum; weights default to 1.0 but are exposed for
-tuning.
+Decoupled stage (paper §4.3 Pipelines 2-4, each module trained by its own
+pipeline with isolated gradients):
+  - f_theta : KL against the normalised C0 visit distribution (Pipeline 2)
+  - g_phi   : reality-grounded HYBRID supervision (Pipeline 3 / §3.4.2):
+              L = L_outcome + lambda_frozen * L_frozen + lambda_anchor * L_anchor
+  - d_psi   : KL against the C0 visit distribution on the aggregated decision
+              input (Pipeline 4; decision-flip labels need live MCTS and are
+              deferred)
+  - opponent proxy : KL against the C1 (next-turn) visit distribution
+              (§3.4.1 pre-training; frozen before lookahead integration)
 """
 
 from __future__ import annotations
@@ -87,6 +95,57 @@ def score_ce_loss(
     log_probs = F.log_softmax(score_logits, dim=-1)
     ce = -(score_target * log_probs).sum(dim=-1).mean()
     return ce
+
+
+def hybrid_value_loss(
+    value_pred: torch.Tensor,
+    outcome_target: torch.Tensor,
+    frozen_target: torch.Tensor | None = None,
+    anchor_target: torch.Tensor | None = None,
+    anchor_mask: torch.Tensor | None = None,
+    lambda_frozen: float = 0.5,
+    lambda_anchor: float = 2.5,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """g_phi hybrid supervision (paper §3.4.2 / Pipeline 3).
+
+    L_total = L_outcome + lambda_frozen * L_frozen + lambda_anchor * L_anchor
+
+    * L_outcome: MSE against the reality-grounded TD target (win-loss from
+      the side-to-move's perspective, backed by the actual game result) —
+      the PRIMARY label; the frozen evaluator is an auxiliary, never a cap.
+    * L_frozen: MSE against the frozen evaluator snapshot v_frozen. Skipped
+      when no snapshot exists yet — the paper updates snapshots
+      capability-based after each training round (lambda_frozen < 1 by spec).
+    * L_anchor: MSE against the Rule-Engine-style anchor on the positions
+      where one is available. The npz source is `valueTargetsNCHW` C4 (the
+      final area/territory margin — the closest match to the paper's "final
+      precise score" anchor); samples with an all-zero C4 (weight 0 in the
+      source data) are masked out via ``anchor_mask``. lambda_anchor sits in
+      the paper's soft-label range 2.0-3.0 (the hard 5.0 is reserved for
+      ladder/life-and-death anchors, which the npz data cannot express).
+    """
+    l_out = F.mse_loss(value_pred, outcome_target)
+    total = l_out
+    parts = {"outcome": l_out.item()}
+    if frozen_target is not None:
+        l_fr = F.mse_loss(value_pred, frozen_target)
+        total = total + lambda_frozen * l_fr
+        parts["frozen"] = l_fr.item()
+    else:
+        parts["frozen"] = 0.0
+    if anchor_target is not None:
+        if anchor_mask is not None:
+            m = anchor_mask.to(value_pred.dtype)
+            diff2 = (value_pred - anchor_target) ** 2
+            l_anch = (diff2 * m).sum() / m.sum().clamp(min=1.0)
+        else:
+            l_anch = F.mse_loss(value_pred, anchor_target)
+        total = total + lambda_anchor * l_anch
+        parts["anchor"] = l_anch.item()
+    else:
+        parts["anchor"] = 0.0
+    parts["total"] = total.item()
+    return total, parts
 
 
 def total_loss(

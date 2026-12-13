@@ -187,33 +187,48 @@ Phase 1（当前快照）已交付：全模块就位 + 真实数据管线 + 完�
 约定：权重导出格式定为 **safetensors**（跨语言、零拷贝、带 dtype/shape 元数据，
 契合"本地→Windows→其他"的跨平台目标）；具体 tensor 命名 schema 在任务 1 中定义。
 
-## GTP 对弈引擎（2026-12-13）——对接 GUI 下棋、检验模型
+## GTP 对弈引擎（2026-12-13；同日升级为解耦 v2 契约）——对接 GUI 下棋、检验模型
 
-训练侧导出的**完整监督核心**（CNN+Swin 主干 BN 折叠 + Titans 记忆 MLP +
-policy/value/score 三头，共 ~27.6M 参数）现在可以直接对弈：`--gtp` 模式在
-stdin/stdout 上实现标准 **GTP（Go Text Protocol）**，任何主流围棋 GUI
-（Sabaki / KaTrain / Lizzie / Q5GO）都能连接。
+训练侧导出的**解耦推理栈**（论文 §3.4/§4.3：冻结主干 + Titans + f_θ/g_φ/d_ψ
+三模块，schema `decoupled-v2`）可以直接对弈：`--gtp` 模式在 stdin/stdout 上
+实现标准 **GTP（Go Text Protocol）**，任何主流围棋 GUI（Sabaki / KaTrain /
+Lizzie / Q5GO）都能连接。
 
-### 模型产物（Python 侧导出）
+### 模型产物（Python 侧两阶段训练 + 导出）
 
 ```bash
 cd trainer
-# 从训练检查点导出统一推理文件（EMA 权重优先——KataGo 同款；旧检查点自动回退 raw）
+# 阶段 1（Pipeline 1 热身）：joint 训练主干+Titans+三头 → best.pt / interrupt.pt
+bash train_gpu.sh                       # 或已有 joint 检查点则跳过
+
+# 阶段 2（解耦）：冻结 joint 检查点的主干，四条独立 EI 管线训练
+# f_θ / g_φ / StyleEncoder+OpponentProxy / d_ψ（梯度级隔离）
+PYTHON_GIL=0 /home/shimingzhe/stargo_env315t/bin/python train_stargo.py \
+    --mini --stage modules --modules-from ../checkpoints/gpu_run/best.pt \
+    --data-dir ../data --checkpoint-dir ../checkpoints/gpu_run \
+    --batch-size 512 --epochs 1
+
+# 导出统一推理文件（joint 取 EMA 优先；modules 取五模块状态）
 PYTHON_GIL=0 /home/shimingzhe/stargo_env315t/bin/python export_inference.py \
-    --variant mini --checkpoint ../checkpoints/gpu_run/interrupt.pt
-# → ../checkpoints/gpu_run/stargo_inference.safetensors（~110MB，134 张量 + 黄金向量）
+    --variant mini \
+    --joint ../checkpoints/gpu_run/best.pt \
+    --modules ../checkpoints/gpu_run/best_modules.pt
+# → ../checkpoints/gpu_run/stargo_inference.safetensors
 ```
 
-文件内含：折叠后的 `cnn.*`/`swin.*`/`gate.*`/`swin_proj.*`、`titans.net.*`、
-三头 `*_head.*`、两组黄金向量（随机 + 真实规则编码的 19 维全局特征输入及其
-Python 参考输出），metadata 记录 variant/epoch/EMA 来源/规则编码。
+文件内含：BN 折叠后的 `cnn.*`/`swin.*`/`gate.*`/`swin_proj.*`、`titans.net.*`、
+五模块 `f_theta.net.*` / `g_phi.net.*` / `d_psi.net.*` / `style_encoder.*` /
+`opponent_proxy.*`（后两者为 §3.4.1 look-ahead 预训练产物，直接对弈路径暂不
+消费，留给运行时搜索集成）、两组黄金向量（随机 + 真实规则编码全局特征输入）
+及全部模块的 Python 参考输出；metadata 记录 `schema=decoupled-v2`、各模块
+维度契约与来源检查点。
 
 ### Rust 侧验证与运行
 
 ```bash
 cd engine
 cargo build --release
-# ① 推理桥验证：黄金 (planes, globals) 向量全链路回放（exit 0 = 通过）
+# ① 推理桥验证：黄金 (planes, tree) 向量全链路回放 f_final→f_θ→g_φ→d_ψ（exit 0 = 通过）
 ./target/release/stargo --verify-inference \
     --inference-weights ../checkpoints/gpu_run/stargo_inference.safetensors
 # ② GTP 服务器
@@ -221,12 +236,17 @@ cargo build --release
     --inference-weights ../checkpoints/gpu_run/stargo_inference.safetensors
 ```
 
-- **落子策略**：policy head 直接落子——每手一次前向（release CPU 实测
-  ~260ms/手），对合法着点取 362 维 policy logits 的 argmax。`pass` 默认被
-  抑制（弱模型早期 pass 会过早终局），除非盘上无点可下；`--allow-pass`
-  可让引擎完全尊重网络的 pass logit。
-- **每手 stderr 检验日志**：top-5 候选与概率、value 头输出（执子方视角，
-  clamp 到 [-1,1]）、推理耗时——训练检验直接看这里。
+- **落子策略**：**d_ψ 决策层直接落子**（论文 §3.4 decision step：聚合搜索
+  信息输出最终着法）——每手一次前向（mini release CPU 实测 ~260ms/手），
+  对合法着点取 362 维 d_ψ logits 的 argmax。搜索树状态向量（128 维）在直接
+  对弈路径为零填充——与训练占位一致（npz 无 MCTS 树状态），待运行时搜索
+  集成后由活树填充。`pass` 默认被抑制（弱模型早期 pass 会过早终局），除非
+  盘上无点可下；`--allow-pass` 可让引擎完全尊重网络的 pass logit。
+- **每手 stderr 检验日志**：d_ψ top-3 与概率（落子依据）、f_θ top-3（搜索
+  优先级对照）、g_φ value（执子方视角，clamp 到 [-1,1]）、推理耗时。
+- **模块 I/O 不含 V7 全局特征**：论文的模块规格没有 global-features 通道，
+  解耦栈只消费 22 空间平面（komi/规则编码不进模块输入——已知取舍，
+  `go::globals` 模块保留给未来 look-ahead 集成）。
 - **支持命令**：`protocol_version` / `name` / `version` / `known_command` /
   `list_commands` / `boardsize`(仅19) / `clear_board` / `komi` / `play` /
   `genmove` / `undo` / `showboard` / `final_score` / `quit`。
@@ -234,10 +254,11 @@ cargo build --release
 - **坐标映射**（与训练数据严格一致）：GTP 顶点列字母（跳过 I）→ x，行号 r
   （1 = 底边）→ 内部 y = 19 − r，点索引 = y·19 + x——即 KataGo
   `NNPos::xyToPos` 的 pos，模型看到的棋盘方向与训练平面相同。
-- **输入特征**：活棋盘 → `board_to_planes_v7`（22 空间平面，含梯子搜索）+
-  `go::globals::board_to_globals_v7`（19 维全局通道，KataGo V7 语义，规则
-  编码默认中国规则：位置超劫/自杀非法/比目法/无 tax）。已知偏差（superko
-  禁着集、pass-alive 面积推理、spight-like 终局标志）见各模块头部注释。
+- **输入特征**：活棋盘 → `board_to_planes_v7`（22 空间平面，含梯子搜索；
+  近五手着法平面 9–13 同时是 StyleEncoder 的历史输入源）。已知偏差
+  （superko 禁着集、pass-alive 面积推理、spight-like 终局标志）见各模块
+  头部注释。`go::globals::board_to_globals_v7`（19 维全局通道，KataGo V7
+  语义）保留为已验证基础设施，供未来 look-ahead 集成使用。
 - **计分**：`final_score` 用中国规则比目（面积法），无死子自动判定——
   pass 终局时死子通常已被提净，与训练报告同一约定。
 

@@ -51,7 +51,7 @@ use std::collections::BTreeMap;
 use anyhow::{bail, Context, Result};
 
 use crate::nn::sigmoid;
-use crate::weights::{Tensor, Weights};
+use crate::weights::Weights;
 
 /// Backbone architecture contract (mirrors the Python `ModelConfig` fields
 /// the forward pass depends on).
@@ -1099,7 +1099,7 @@ pub fn verify_backbone(path: &str) -> Result<bool> {
 mod tests {
     use super::*;
     use crate::rng::Rng;
-    use crate::weights::encode;
+    use crate::weights::{encode, Tensor};
 
     #[test]
     fn gelu_matches_reference() {

@@ -18,9 +18,42 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
-"""Neural modules of the STARGO supervised training core."""
+"""Neural modules of the STARGO supervised training core.
 
-from .model import HybridBackbone, STARGO, ModelConfig, TitansMemory
+Joint (Pipeline-1 warmup) stack: ``STARGO`` = HybridBackbone + TitansMemory +
+policy/value/score heads, trained as one model.
+
+Decoupled stack (paper §3.4 / §4.3, stage ``modules``): the independently
+trained EI pipelines — ``SearchPolicy`` (f_θ), ``StyleEncoder`` +
+``OpponentProxy`` (style-aware look-ahead pre-training), ``LookaheadValue``
+(g_φ, hybrid supervision) and ``DecisionNet`` (d_ψ) — each consuming the
+frozen trunk feature with isolated gradients.
+"""
+
+from .model import (
+    DecisionNet,
+    HybridBackbone,
+    LookaheadValue,
+    ModelConfig,
+    OpponentProxy,
+    STARGO,
+    SearchPolicy,
+    StyleEncoder,
+    TitansMemory,
+    search_aggregates,
+)
 from .swin import SwinEncoder
 
-__all__ = ["HybridBackbone", "STARGO", "ModelConfig", "TitansMemory", "SwinEncoder"]
+__all__ = [
+    "HybridBackbone",
+    "STARGO",
+    "ModelConfig",
+    "TitansMemory",
+    "SwinEncoder",
+    "SearchPolicy",
+    "StyleEncoder",
+    "OpponentProxy",
+    "LookaheadValue",
+    "DecisionNet",
+    "search_aggregates",
+]

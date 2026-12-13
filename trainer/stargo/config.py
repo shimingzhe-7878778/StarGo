@@ -88,6 +88,23 @@ class TrainConfig:
     w_value: float = 1.0
     w_score: float = 1.0
 
+    # ---- Decoupled stage (paper §4.3: independent EI pipelines per module) ----
+    # "joint"   = Pipeline-1 warmup: backbone+Titans+heads trained as one model
+    #             (the existing full-data runs).
+    # "modules" = decoupled: load a joint checkpoint, FREEZE backbone+Titans,
+    #             and train f_θ / g_φ / StyleEncoder+OpponentProxy / d_ψ through
+    #             four independent optimizers with gradient-level isolation
+    #             (detached trunk features; no module's gradients reach another).
+    stage: str = "joint"
+    # Joint checkpoint providing the frozen trunk (required when stage="modules")
+    modules_from: Optional[str] = None
+    # Frozen g_φ snapshot for the L_frozen stabilizer term (§3.4.2). The paper
+    # updates it capability-based after each round; here it is an explicit path
+    # (None = term disabled until a converged g_φ exists).
+    gphi_snapshot: Optional[str] = None
+    lambda_frozen: float = 0.5  # stabilizer weight (< 1 by spec)
+    lambda_anchor: float = 2.5  # soft-anchor weight (paper range 2.0-3.0)
+
     @classmethod
     def from_args(cls, **kwargs) -> "TrainConfig":
         """Build config from keyword arguments (for CLI parsing)."""

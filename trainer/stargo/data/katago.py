@@ -152,6 +152,24 @@ def value_target_scalar(value_targets: np.ndarray) -> float:
     return float(np.clip(c4.mean() / 120.0, -1.0, 1.0))
 
 
+def territory_anchor(value_targets: np.ndarray) -> tuple[float, float]:
+    """(anchor_value, mask) from ``valueTargetsNCHW`` channel C4.
+
+    C4 is the final area/territory margin in [-120, 120] from the
+    side-to-move's perspective — the npz data's closest match to the paper's
+    Rule-Engine "final precise score" anchor (g_phi hybrid supervision,
+    §3.4.2). Scaled by 60 (a decisive ~30-point margin maps to 0.5) and
+    clipped to [-1, 1]. Returns mask=0 when C4 is all-zero (the source data
+    writes zeros when the corresponding target weight is 0), so the sample
+    is excluded from the anchor term rather than contributing a fake 0.
+    """
+    v = np.asarray(value_targets, dtype=np.float32)
+    c4 = v[4] if v.ndim == 3 and v.shape[0] >= 5 else v
+    if float(np.abs(c4).sum()) <= 0.0:
+        return 0.0, 0.0
+    return float(np.clip(c4.mean() / 60.0, -1.0, 1.0)), 1.0
+
+
 def score_distribution(score_distr: np.ndarray) -> np.ndarray:
     """Normalise KataGo's ``scoreDistrN`` row into a probability distribution.
 

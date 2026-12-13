@@ -47,6 +47,7 @@ from .katago import (
     MOVES,
     normalize_policy,
     score_distribution,
+    territory_anchor,
     unpack_binary_planes,
     value_target_scalar,
     win_loss_value,
@@ -123,11 +124,17 @@ def apply_random_symmetry(
     flip = bool(rng.integers(0, 2))
     planes_t, policy_t = _d4_symmetry(k, flip)
     sample["input"] = torch.from_numpy(planes_t(sample["input"].numpy()))
-    dist = sample["policy_target"].numpy()
-    board = policy_t(dist[: MOVES - 1].reshape(BOARD, BOARD))
-    sample["policy_target"] = torch.from_numpy(
-        np.ascontiguousarray(np.concatenate([board.reshape(-1), dist[MOVES - 1 :]]), dtype=np.float32)
-    )
+
+    def transform_dist(dist: np.ndarray) -> torch.Tensor:
+        # Both visit-distribution targets (C0 current turn, C1 next turn) live
+        # in the same 362-move space and transform identically.
+        board = policy_t(dist[: MOVES - 1].reshape(BOARD, BOARD))
+        return torch.from_numpy(
+            np.ascontiguousarray(np.concatenate([board.reshape(-1), dist[MOVES - 1 :]]), dtype=np.float32)
+        )
+
+    sample["policy_target"] = transform_dist(sample["policy_target"].numpy())
+    sample["policy_target_next"] = transform_dist(sample["policy_target_next"].numpy())
     return sample
 
 
@@ -184,12 +191,25 @@ class StargoDataset(IterableDataset):
                 "input": torch.from_numpy(planes[i]),
                 "global": torch.from_numpy(np.ascontiguousarray(global_in[i][: self.global_dim]).astype(np.float32)),
                 "policy_target": torch.full((MOVES,), 1.0 / MOVES, dtype=torch.float32),
+                # C1 = next-turn visit distribution (KataGo policyTargetsNCMove
+                # channel 1) — the opponent-proxy pre-training label (paper
+                # §3.4.1 / Pipeline 3). Same uniform dummy convention as C0.
+                "policy_target_next": torch.full((MOVES,), 1.0 / MOVES, dtype=torch.float32),
                 "value_target": torch.tensor(0.0, dtype=torch.float32),
+                # g_phi soft anchor (paper §3.4.2): Rule-Engine-style label
+                # from valueTargetsNCHW C4; mask=0 when the source has none.
+                "anchor_target": torch.tensor(0.0, dtype=torch.float32),
+                "anchor_mask": torch.tensor(0.0, dtype=torch.float32),
                 "score_target": torch.full((self.score_dim,), 1.0 / self.score_dim, dtype=torch.float32),
                 "source": None,
             }
+            if value is not None:
+                a_val, a_mask = territory_anchor(value[i])
+                sample["anchor_target"] = torch.tensor(a_val, dtype=torch.float32)
+                sample["anchor_mask"] = torch.tensor(a_mask, dtype=torch.float32)
             if policy is not None:
-                sample["policy_target"] = torch.from_numpy(np.ascontiguousarray(normalize_policy(policy[i]).astype(np.float32)))
+                sample["policy_target"] = torch.from_numpy(np.ascontiguousarray(normalize_policy(policy[i], channel=0).astype(np.float32)))
+                sample["policy_target_next"] = torch.from_numpy(np.ascontiguousarray(normalize_policy(policy[i], channel=1).astype(np.float32)))
             if global_targets is not None:
                 # KataGo primary scalar value target: win - loss from the
                 # perspective of the player to move (globalTargetsNC C0-C1).

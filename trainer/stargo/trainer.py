@@ -33,8 +33,17 @@ from torch.utils.data import DataLoader
 
 from .config import TrainConfig
 from .data import build_datasets
-from .losses import total_loss
-from .models import STARGO, ModelConfig
+from .losses import hybrid_value_loss, policy_kl_loss, total_loss
+from .models import (
+    STARGO,
+    DecisionNet,
+    LookaheadValue,
+    ModelConfig,
+    OpponentProxy,
+    SearchPolicy,
+    StyleEncoder,
+    search_aggregates,
+)
 
 
 def get_lr(epoch: int, cfg: TrainConfig) -> float:
@@ -408,7 +417,15 @@ def train(
     resume_from: Optional[str] = None,
     model_cfg: Optional[ModelConfig] = None,
 ) -> dict[str, float]:
-    """Full training run. Returns final validation loss breakdown."""
+    """Full training run. Returns final validation loss breakdown.
+
+    ``cfg.stage`` selects the pipeline (paper §4.3):
+      * ``"joint"``   — Pipeline-1 warmup: backbone+Titans+heads as one model
+      * ``"modules"`` — decoupled: frozen trunk + four independent EI pipelines
+    """
+    if cfg.stage == "modules":
+        return train_decoupled(cfg, resume_from=resume_from, model_cfg=model_cfg)
+
     device = cfg.device if torch.cuda.is_available() or cfg.device == "cpu" else "cpu"
     print(f"device: {device}")
 
@@ -616,6 +633,343 @@ def train(
                 "\n[interrupt] Ctrl+C: no trained batch yet in this epoch — no checkpoint saved",
                 flush=True,
             )
+        raise
+
+    return val_losses
+
+
+# ---------------------------------------------------------------------------
+# Decoupled training — paper §4.3, Pipelines 2/3/3a/3b/4.
+#
+# The joint (warmup) checkpoint provides the FROZEN trunk (backbone+Titans,
+# Pipeline 1). Four independent EI pipelines then train on detached trunk
+# features with gradient-level isolation (§4.1: "no module's gradients flow
+# into another" — structurally guaranteed here: disjoint parameter sets, one
+# backward over the sum of four independent graphs):
+#
+#   Pipeline 2  f_θ  SearchPolicy     KL(C0 visit distribution)
+#   Pipeline 3  g_φ  LookaheadValue   hybrid: outcome + λ_frozen·frozen + λ_anchor·anchor
+#   Pipeline 3a style StyleEncoder+OpponentProxy  KL(C1) + 0.25·MSE(v_proxy, -value)
+#   Pipeline 4  d_ψ  DecisionNet      KL(C0) over the aggregated decision input
+#
+# Known data limitations (documented deviations):
+#   * the 128-dim tree-state vector is zero-filled (npz carries no MCTS tree
+#     state; the Rust runtime fills it from the live tree);
+#   * L_frozen needs a converged g_φ snapshot (--gphi-snapshot); disabled
+#     until one exists;
+#   * L_anchor uses valueTargetsNCHW C4 (final area margin) as the soft
+#     Rule-Engine-style anchor — ladder/life-and-death anchors are not
+#     expressible in the npz data;
+#   * the style encoder sees the V7 five-move history (up to 3 opponent
+#     moves), not the paper's N=20-30 (data constraint);
+#   * d_ψ decision-flip labels (deeper-search flips) need live MCTS — the
+#     pipeline trains on the C0 visit distribution instead.
+# ---------------------------------------------------------------------------
+
+
+def _load_frozen_trunk(cfg: TrainConfig, mc: ModelConfig, device: str):
+    """Load the joint checkpoint and freeze backbone+Titans (Pipeline 1 output).
+
+    Returns ``(trunk, ckpt_meta)`` where ``ckpt_meta`` records the source
+    path/epoch for the modules checkpoint provenance.
+    """
+    if not cfg.modules_from:
+        raise SystemExit("--stage modules requires --modules-from <joint checkpoint path>")
+    ckpt = torch.load(cfg.modules_from, map_location="cpu", weights_only=False)
+    weights = ckpt.get("ema_state_dict") or ckpt.get("model_state_dict")
+    if weights is None:
+        raise SystemExit(f"{cfg.modules_from}: no model_state_dict/ema_state_dict found")
+    trunk = STARGO(mc).to(device)
+    trunk.load_state_dict(weights)
+    trunk.eval()
+    for p in trunk.parameters():
+        p.requires_grad_(False)
+    src = "EMA" if ckpt.get("ema_state_dict") is not None else "raw"
+    print(f"[trunk] frozen backbone+Titans from {cfg.modules_from} ({src} weights, epoch {ckpt.get('epoch')})")
+    return trunk, ckpt
+
+
+def _build_modules(mc: ModelConfig, device: str) -> dict[str, nn.Module]:
+    mods = {
+        "f_theta": SearchPolicy(mc),
+        "style_encoder": StyleEncoder(mc),
+        "opponent_proxy": OpponentProxy(mc),
+        "g_phi": LookaheadValue(mc),
+        "d_psi": DecisionNet(mc),
+    }
+    for name, m in mods.items():
+        n = sum(p.numel() for p in m.parameters())
+        print(f"[modules] {name}: {n:,} params")
+    return {k: v.to(device) for k, v in mods.items()}
+
+
+def _save_modules_checkpoint(
+    cfg: TrainConfig,
+    mods: dict[str, nn.Module],
+    optimizers: dict[str, torch.optim.Optimizer],
+    epoch: int,
+    batches_done: int,
+    best_val: float,
+    trunk_meta: dict,
+    path: Path,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "stage": "modules",
+            "epoch": epoch,
+            "batches_done": batches_done,
+            "best_val": best_val,
+            "trunk_source": trunk_meta.get("path"),
+            "trunk_epoch": trunk_meta.get("epoch"),
+            **{name: m.state_dict() for name, m in mods.items()},
+            "optimizers": {name: opt.state_dict() for name, opt in optimizers.items()},
+            "config": cfg.__dict__,
+        },
+        path,
+    )
+
+
+def train_decoupled(
+    cfg: TrainConfig,
+    resume_from: Optional[str] = None,
+    model_cfg: Optional[ModelConfig] = None,
+) -> dict[str, float]:
+    """Decoupled stage: four independent EI pipelines on the frozen trunk."""
+    device = cfg.device if torch.cuda.is_available() or cfg.device == "cpu" else "cpu"
+    print(f"device: {device}")
+    if device == "cuda" and torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
+        print("[gpu] TF32 enabled (matmul + cudnn, float32 matmul precision 'high')")
+
+    mc = model_cfg if model_cfg is not None else ModelConfig()
+    trunk, trunk_ckpt = _load_frozen_trunk(cfg, mc, device)
+    trunk_meta = {"path": cfg.modules_from, "epoch": trunk_ckpt.get("epoch")}
+    mods = _build_modules(mc, device)
+
+    # Optional frozen g_φ snapshot (L_frozen stabilizer, §3.4.2).
+    frozen_g = None
+    if cfg.gphi_snapshot:
+        snap = torch.load(cfg.gphi_snapshot, map_location="cpu", weights_only=False)
+        frozen_g = LookaheadValue(mc).to(device)
+        frozen_g.load_state_dict(snap.get("g_phi", snap))
+        frozen_g.eval()
+        for p in frozen_g.parameters():
+            p.requires_grad_(False)
+        print(f"[g_phi] frozen snapshot loaded from {cfg.gphi_snapshot} (λ_frozen={cfg.lambda_frozen})")
+    else:
+        print("[g_phi] no --gphi-snapshot: L_frozen term disabled until a converged g_φ exists")
+
+    # Four independent optimizers (Pipeline isolation).
+    optimizers = {
+        "f_theta": torch.optim.AdamW(mods["f_theta"].parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay),
+        "style_proxy": torch.optim.AdamW(
+            list(mods["style_encoder"].parameters()) + list(mods["opponent_proxy"].parameters()),
+            lr=cfg.learning_rate,
+            weight_decay=cfg.weight_decay,
+        ),
+        "g_phi": torch.optim.AdamW(mods["g_phi"].parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay),
+        "d_psi": torch.optim.AdamW(mods["d_psi"].parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay),
+    }
+
+    train_ds, val_ds = build_datasets(
+        cfg.data_dir,
+        val_fraction=cfg.val_fraction,
+        max_files=cfg.max_files,
+        max_npz=cfg.max_npz,
+        val_max_npz=cfg.val_max_npz,
+    )
+    common_loader: dict = {}
+    if cfg.num_workers > 0:
+        common_loader = dict(persistent_workers=True, prefetch_factor=4 if cfg.num_workers <= 8 else 2)
+    train_loader = DataLoader(
+        train_ds, batch_size=cfg.batch_size, shuffle=False,
+        num_workers=cfg.num_workers, pin_memory=cfg.pin_memory and device == "cuda", **common_loader,
+    )
+    val_loader = DataLoader(val_ds, batch_size=cfg.batch_size, shuffle=False, num_workers=min(cfg.num_workers, 4))
+
+    start_epoch, resume_batches, best_val = 0, 0, float("inf")
+    if resume_from:
+        ck = torch.load(resume_from, map_location="cpu", weights_only=False)
+        if ck.get("stage") != "modules":
+            raise SystemExit(f"{resume_from}: not a modules-stage checkpoint (stage={ck.get('stage')!r})")
+        for name in mods:
+            mods[name].load_state_dict(ck[name])
+        for name, opt in optimizers.items():
+            if name in ck.get("optimizers", {}):
+                opt.load_state_dict(ck["optimizers"][name])
+        best_val = ck.get("best_val", float("inf"))
+        if ck.get("batches_done", 0) > 0:
+            start_epoch, resume_batches = ck["epoch"], ck["batches_done"]
+        else:
+            start_epoch = ck.get("epoch", 0) + 1
+        print(f"[resume] modules from {resume_from}: epoch {start_epoch}, skip {resume_batches} batches, best_val {best_val:.4f}")
+
+    pos = {"epoch": start_epoch - 1, "batches_done": 0, "best_val": best_val}
+    tree_dim = mc.tree_state_dim
+    val_losses: dict[str, float] = {}
+
+    def forward_batch(sample: dict):
+        """One batch through the frozen trunk + the four pipelines.
+
+        Returns (total_loss, per-pipeline loss breakdown). The four graphs
+        are disjoint (trunk under no_grad, d_ψ aggregates detached), so a
+        single backward() keeps every pipeline's gradients inside its own
+        parameters — gradient-level isolation by construction.
+        """
+        planes = sample["input"].to(device, non_blocking=True)
+        b = planes.shape[0]
+        with torch.no_grad():
+            f_final = trunk.titans(trunk.backbone(planes))
+        tree = torch.zeros(b, tree_dim, device=device)
+
+        c0 = sample["policy_target"].to(device, non_blocking=True)
+        c1 = sample["policy_target_next"].to(device, non_blocking=True)
+        v_tgt = sample["value_target"].to(device, non_blocking=True)
+        a_tgt = sample["anchor_target"].to(device, non_blocking=True)
+        a_mask = sample["anchor_mask"].to(device, non_blocking=True)
+
+        logits_f = mods["f_theta"](f_final, tree)
+        l_f = policy_kl_loss(logits_f, c0)
+
+        v_g = mods["g_phi"](f_final)
+        with torch.no_grad():
+            frozen_v = frozen_g(f_final) if frozen_g is not None else None
+        use_anchor = a_mask.sum() > 0
+        l_g, g_parts = hybrid_value_loss(
+            v_g, v_tgt,
+            frozen_target=frozen_v,
+            anchor_target=a_tgt if bool(use_anchor) else None,
+            anchor_mask=a_mask,
+            lambda_frozen=cfg.lambda_frozen,
+            lambda_anchor=cfg.lambda_anchor,
+        )
+
+        z = mods["style_encoder"](planes)
+        pi_p, v_p = mods["opponent_proxy"](f_final, z)
+        l_s = policy_kl_loss(pi_p, c1) + 0.25 * nn.functional.mse_loss(v_p, -v_tgt)
+
+        agg = search_aggregates(torch.softmax(logits_f, dim=-1), v_g)
+        logits_d = mods["d_psi"](f_final, tree, agg)
+        l_d = policy_kl_loss(logits_d, c0)
+
+        # l_g is already the λ-weighted total tensor (outcome + frozen + anchor)
+        total = l_f + l_g + l_s + l_d
+        parts = {
+            "f_theta": l_f.item(),
+            "g_outcome": g_parts["outcome"],
+            "g_frozen": g_parts["frozen"],
+            "g_anchor": g_parts["anchor"],
+            "g_total": g_parts["total"],
+            "proxy": l_s.item(),
+            "d_psi": l_d.item(),
+            "total": float(total.item()),
+        }
+        return total, parts
+
+    try:
+        for epoch in range(start_epoch, cfg.epochs):
+            lr = get_lr(epoch, cfg)
+            for opt in optimizers.values():
+                for group in opt.param_groups:
+                    group["lr"] = lr
+            print(
+                f"epoch {epoch}: start (lr={lr:.2e}, batch={cfg.batch_size}, "
+                f"replay-skipping {resume_batches} consumed batches — re-reading data, no training compute)"
+                if resume_batches
+                else f"epoch {epoch}: start (lr={lr:.2e}, batch={cfg.batch_size})",
+                flush=True,
+            )
+            win: dict[str, float] = {}
+            win_n = 0
+            seen = 0
+            t0 = time.time()
+            count = 0
+            done_abs = resume_batches
+            for batch_idx, sample in enumerate(train_loader):
+                if resume_batches and batch_idx < resume_batches:
+                    continue
+                total, parts = forward_batch(sample)
+                for opt in optimizers.values():
+                    opt.zero_grad(set_to_none=True)
+                total.backward()
+                if cfg.max_grad_norm > 0:
+                    for opt in optimizers.values():
+                        torch.nn.utils.clip_grad_norm_(
+                            [p for group in opt.param_groups for p in group["params"]],
+                            cfg.max_grad_norm,
+                        )
+                for opt in optimizers.values():
+                    opt.step()
+                count += 1
+                seen += sample["input"].shape[0]
+                done_abs = resume_batches + count
+                pos["epoch"] = epoch
+                pos["batches_done"] = done_abs
+                for k, v in parts.items():
+                    win[k] = win.get(k, 0.0) + v
+                win_n += 1
+                if win_n >= cfg.log_interval or (count == 1):
+                    w = win_n
+                    rate = seen / max(time.time() - t0, 1e-9)
+                    vram = f", vram {torch.cuda.memory_allocated() / 1e9:.1f}GB" if device == "cuda" else ""
+                    print(
+                        f"epoch {epoch} batch {done_abs}: "
+                        f"fθ={win['f_theta'] / w:.3f} "
+                        f"g(out={win['g_outcome'] / w:.3f},fr={win['g_frozen'] / w:.3f},an={win['g_anchor'] / w:.3f}) "
+                        f"proxy={win['proxy'] / w:.3f} dψ={win['d_psi'] / w:.3f} tot={win['total'] / w:.3f} "
+                        f"| {rate:.0f} samples/s, {_human_count(seen)} seen, {time.time() - t0:.0f}s{vram}",
+                        flush=True,
+                    )
+                    win = {}
+                    win_n = 0
+                if cfg.checkpoint_batches > 0 and count % cfg.checkpoint_batches == 0:
+                    _save_modules_checkpoint(
+                        cfg, mods, optimizers, epoch, done_abs, pos["best_val"], trunk_meta,
+                        Path(cfg.checkpoint_dir) / "modules.pt",
+                    )
+                    print(f"  [ckpt] saved modules.pt (epoch {epoch}, batch {done_abs}, {_human_count(seen)} samples)", flush=True)
+                resume_batches = 0  # only the first epoch replays
+
+            # --- validation (no_grad, all four pipelines) ---
+            vloss: dict[str, float] = {}
+            vcount = 0
+            with torch.no_grad():
+                for sample in val_loader:
+                    _, parts = forward_batch(sample)
+                    for k, v in parts.items():
+                        vloss[k] = vloss.get(k, 0.0) + v
+                    vcount += 1
+            vloss = {k: v / max(vcount, 1) for k, v in vloss.items()}
+            val_losses = vloss
+            elapsed = time.time() - t0
+            rate = seen / max(elapsed, 1e-9)
+            print(
+                f"epoch {epoch} done: val fθ={vloss['f_theta']:.4f} g_tot={vloss['g_total']:.4f} "
+                f"(out={vloss['g_outcome']:.4f} fr={vloss['g_frozen']:.4f} an={vloss['g_anchor']:.4f}) "
+                f"proxy={vloss['proxy']:.4f} dψ={vloss['d_psi']:.4f} tot={vloss['total']:.4f} "
+                f"({elapsed:.1f}s, {rate:.0f} samples/s)",
+                flush=True,
+            )
+
+            _save_modules_checkpoint(cfg, mods, optimizers, epoch, 0, vloss["total"], trunk_meta,
+                                     Path(cfg.checkpoint_dir) / f"modules_epoch_{epoch}.pt")
+            pos["best_val"] = min(pos["best_val"], vloss["total"])
+            if vloss["total"] < best_val:
+                best_val = vloss["total"]
+                _save_modules_checkpoint(cfg, mods, optimizers, epoch, 0, best_val, trunk_meta,
+                                         Path(cfg.checkpoint_dir) / "best_modules.pt")
+                print(f"  [best] epoch {epoch}: val tot={best_val:.4f} → saved best_modules.pt", flush=True)
+    except KeyboardInterrupt:
+        path = Path(cfg.checkpoint_dir) / "modules_interrupt.pt"
+        if pos["epoch"] >= 0:
+            _save_modules_checkpoint(cfg, mods, optimizers, pos["epoch"], pos["batches_done"],
+                                     pos["best_val"], trunk_meta, path)
+            print(f"\n[interrupt] Ctrl+C: saved {path} (epoch {pos['epoch']} @ batch {pos['batches_done']}, all 4 optimizer states)", flush=True)
+        else:
+            print("\n[interrupt] Ctrl+C: no trained batch yet — no checkpoint saved", flush=True)
         raise
 
     return val_losses

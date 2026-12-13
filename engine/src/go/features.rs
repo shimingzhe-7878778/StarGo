@@ -66,7 +66,7 @@
 //!   (globals 0–4) in the full V7 input; those globals are not consumed on
 //!   the engine's inference path, so the spatial planes simply omit them.
 
-use super::board::{Board, Color, Move, PASS, POINTS, Stone};
+use super::board::{Board, Move, PASS, POINTS, Stone};
 use super::ladders::{find_liberties, iter_ladders};
 use super::rule_engine::RuleEngine;
 
@@ -231,6 +231,7 @@ pub fn board_to_planes_v7(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::go::board::Color;
 
     fn board_with(stones: &[(usize, Stone)], turn: Color, ko: Option<usize>) -> Board {
         let mut b = Board::new();
