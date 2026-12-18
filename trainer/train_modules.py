@@ -332,6 +332,14 @@ def launch(args, name: str) -> int:
                 f"pipeline '{name}' needs --modules-from <joint checkpoint> "
                 "(the frozen trunk source, paper §4.3 Pipeline 1 output)"
             )
+        # Fail fast on the single coupling point: the frozen trunk checkpoint
+        # must exist before any module training starts. Full validation
+        # (joint-stage check + model-contract load) happens at trunk load.
+        if not Path(args.modules_from).is_file():
+            raise SystemExit(
+                f"pipeline '{name}' needs an existing frozen-trunk checkpoint, but "
+                f"--modules-from points to a missing file: {args.modules_from}"
+            )
         train_decoupled(cfg, resume_from=args.resume, model_cfg=mc, only={name})
     return 0
 

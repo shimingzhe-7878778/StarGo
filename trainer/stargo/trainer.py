@@ -667,26 +667,80 @@ def train(
 # ---------------------------------------------------------------------------
 
 
+def validate_joint_checkpoint(path: Optional[str], mc: ModelConfig, device: str):
+    """Validate and load the frozen trunk — the ONE coupling point of the
+    decoupled stage (paper §4.3).
+
+    Every module pipeline (f_θ / g_φ / style+proxy / d_ψ) trains on top of a
+    trained Pipeline-1 (joint) backbone+Titans, so this checkpoint must exist
+    and be valid BEFORE any module training starts. Checks, in order — each
+    fails fast with an actionable message:
+
+      1. the path is set and the file exists;
+      2. it loads as a torch checkpoint;
+      3. it is NOT a modules-stage checkpoint (those are decoupled-stage
+         OUTPUTS; the trunk source must be a joint/Pipeline-1 checkpoint);
+      4. it carries ``model_state_dict`` or ``ema_state_dict`` (EMA preferred);
+      5. the weights match the model contract (strict ``load_state_dict``:
+         key set + tensor shapes).
+
+    Returns ``(trunk, ckpt)`` with the trunk frozen (``eval()`` + gradients
+    off), ready to feed detached features to the module pipelines.
+    """
+    if not path:
+        raise SystemExit(
+            "--stage modules requires --modules-from <joint checkpoint path>: the frozen "
+            "trunk (Pipeline-1 output) is the single coupling point every module pipeline "
+            "trains on"
+        )
+    p = Path(path)
+    if not p.is_file():
+        raise SystemExit(
+            f"frozen trunk checkpoint not found: {p} — pass an existing joint-stage "
+            "checkpoint (best.pt / interrupt.pt from the --stage joint run)"
+        )
+    try:
+        ckpt = torch.load(p, map_location="cpu", weights_only=False)
+    except Exception as e:  # unreadable / not a torch checkpoint
+        raise SystemExit(f"frozen trunk checkpoint {p} is not a readable torch checkpoint: {e}")
+    if not isinstance(ckpt, dict):
+        raise SystemExit(f"frozen trunk checkpoint {p}: expected a dict, got {type(ckpt).__name__}")
+    if ckpt.get("stage") == "modules":
+        raise SystemExit(
+            f"{p}: this is a modules-stage checkpoint (a decoupled-stage OUTPUT). "
+            "--modules-from needs the joint-stage (Pipeline-1) checkpoint that "
+            "provides the frozen trunk"
+        )
+    weights = ckpt.get("ema_state_dict") or ckpt.get("model_state_dict")
+    if weights is None:
+        raise SystemExit(
+            f"{p}: no model_state_dict/ema_state_dict found — not a joint checkpoint"
+        )
+    trunk = STARGO(mc).to(device)
+    try:
+        trunk.load_state_dict(weights)  # strict: key set + shapes must match the contract
+    except RuntimeError as e:
+        raise SystemExit(
+            f"{p}: weights do not match the model contract (variant mismatch?): {e}"
+        )
+    trunk.eval()
+    for prm in trunk.parameters():
+        prm.requires_grad_(False)
+    src = "EMA" if ckpt.get("ema_state_dict") is not None else "raw"
+    print(
+        f"[trunk] validated + frozen backbone+Titans from {p} "
+        f"({src} weights, epoch {ckpt.get('epoch')}, batches_done {ckpt.get('batches_done', 0)})"
+    )
+    return trunk, ckpt
+
+
 def _load_frozen_trunk(cfg: TrainConfig, mc: ModelConfig, device: str):
     """Load the joint checkpoint and freeze backbone+Titans (Pipeline 1 output).
 
-    Returns ``(trunk, ckpt_meta)`` where ``ckpt_meta`` records the source
-    path/epoch for the modules checkpoint provenance.
+    Thin wrapper over :func:`validate_joint_checkpoint` (the strict pre-flight
+    every decoupled run goes through). Returns ``(trunk, ckpt)``.
     """
-    if not cfg.modules_from:
-        raise SystemExit("--stage modules requires --modules-from <joint checkpoint path>")
-    ckpt = torch.load(cfg.modules_from, map_location="cpu", weights_only=False)
-    weights = ckpt.get("ema_state_dict") or ckpt.get("model_state_dict")
-    if weights is None:
-        raise SystemExit(f"{cfg.modules_from}: no model_state_dict/ema_state_dict found")
-    trunk = STARGO(mc).to(device)
-    trunk.load_state_dict(weights)
-    trunk.eval()
-    for p in trunk.parameters():
-        p.requires_grad_(False)
-    src = "EMA" if ckpt.get("ema_state_dict") is not None else "raw"
-    print(f"[trunk] frozen backbone+Titans from {cfg.modules_from} ({src} weights, epoch {ckpt.get('epoch')})")
-    return trunk, ckpt
+    return validate_joint_checkpoint(cfg.modules_from, mc, device)
 
 
 def _build_modules(mc: ModelConfig, device: str) -> dict[str, nn.Module]:
@@ -777,13 +831,16 @@ def train_decoupled(
     # Optional frozen g_φ snapshot (L_frozen stabilizer, §3.4.2).
     frozen_g = None
     if cfg.gphi_snapshot:
-        snap = torch.load(cfg.gphi_snapshot, map_location="cpu", weights_only=False)
+        snap_path = Path(cfg.gphi_snapshot)
+        if not snap_path.is_file():
+            raise SystemExit(f"--gphi-snapshot checkpoint not found: {snap_path}")
+        snap = torch.load(snap_path, map_location="cpu", weights_only=False)
         frozen_g = LookaheadValue(mc).to(device)
         frozen_g.load_state_dict(snap.get("g_phi", snap))
         frozen_g.eval()
         for p in frozen_g.parameters():
             p.requires_grad_(False)
-        print(f"[g_phi] frozen snapshot loaded from {cfg.gphi_snapshot} (λ_frozen={cfg.lambda_frozen})")
+        print(f"[g_phi] frozen snapshot loaded from {snap_path} (λ_frozen={cfg.lambda_frozen})")
     else:
         print("[g_phi] no --gphi-snapshot: L_frozen term disabled until a converged g_φ exists")
 

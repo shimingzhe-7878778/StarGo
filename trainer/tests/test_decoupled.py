@@ -38,6 +38,7 @@ Run: PYTHON_GIL=0 python tests/test_decoupled.py   (CPU, no data needed)
 from __future__ import annotations
 
 import sys
+import tempfile
 from pathlib import Path
 
 import torch
@@ -55,6 +56,7 @@ from stargo.models import (
     StyleEncoder,
     search_aggregates,
 )
+from stargo.trainer import validate_joint_checkpoint
 
 PASS = 0
 
@@ -194,6 +196,59 @@ def test_gradient_isolation():
           and torch.isfinite(f_theta.net[0].weight.grad).all())
 
 
+def test_trunk_validation():
+    print("[6] frozen-trunk validation (the single coupling point, §4.3)")
+    mc = ModelConfig.smoke()
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+
+        # 1. unset path → SystemExit with the coupling-point explanation.
+        try:
+            validate_joint_checkpoint(None, mc, "cpu")
+            check("unset path rejected", False)
+        except SystemExit as e:
+            check("unset path rejected", "single coupling point" in str(e))
+
+        # 2. missing file → SystemExit (not a raw FileNotFoundError).
+        try:
+            validate_joint_checkpoint(str(td / "nope.pt"), mc, "cpu")
+            check("missing file rejected", False)
+        except SystemExit as e:
+            check("missing file rejected", "not found" in str(e))
+
+        # 3. a modules-stage checkpoint (decoupled OUTPUT) → rejected as trunk.
+        mod_ckpt = td / "modules_stage.pt"
+        torch.save({"stage": "modules", "epoch": 1, "model_state_dict": {}}, mod_ckpt)
+        try:
+            validate_joint_checkpoint(str(mod_ckpt), mc, "cpu")
+            check("modules-stage rejected as trunk", False)
+        except SystemExit as e:
+            check("modules-stage rejected as trunk", "modules-stage" in str(e))
+
+        # 4. a joint checkpoint without any state dict → rejected.
+        empty_joint = td / "empty_joint.pt"
+        torch.save({"stage": "joint", "epoch": 0}, empty_joint)
+        try:
+            validate_joint_checkpoint(str(empty_joint), mc, "cpu")
+            check("weightless joint rejected", False)
+        except SystemExit as e:
+            check("weightless joint rejected", "no model_state_dict" in str(e))
+
+        # 5. a valid joint checkpoint → accepted, trunk frozen (eval + no grad).
+        good = td / "joint_ok.pt"
+        model = STARGO(mc)
+        torch.save(
+            {"stage": "joint", "epoch": 3, "batches_done": 100,
+             "model_state_dict": model.state_dict(),
+             "ema_state_dict": model.state_dict()},
+            good,
+        )
+        trunk, ckpt = validate_joint_checkpoint(str(good), mc, "cpu")
+        check("valid joint accepted", ckpt.get("epoch") == 3)
+        check("trunk in eval mode", not trunk.training)
+        check("trunk gradients off", all(not p.requires_grad for p in trunk.parameters()))
+
+
 def main():
     print("=== decoupled stack tests ===")
     test_aggregates()
@@ -201,6 +256,7 @@ def main():
     test_paper_contracts()
     test_hybrid_loss_masking()
     test_gradient_isolation()
+    test_trunk_validation()
     print(f"✓ all {PASS} checks passed")
     return 0
 
