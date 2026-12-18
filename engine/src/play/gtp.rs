@@ -590,7 +590,7 @@ mod tests {
 
     #[test]
     fn model_input_dimensions() {
-        let mut g = GtpGame::new(7.5, false);
+        let g = GtpGame::new(7.5, false);
         let planes = g.model_input();
         assert_eq!(planes.len(), 22 * POINTS);
     }

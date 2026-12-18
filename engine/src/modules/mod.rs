@@ -26,6 +26,10 @@
 //! pipeline ran this round, while the full supervised gradient step is deferred
 //! to the reference implementation. The frozen components (backbone, rule
 //! experts, frozen evaluator) intentionally never step.
+//!
+//! [`pipeline`] wires these modules (plus explicit empty-interface stubs for
+//! the modules retained per the scope decision) into the paper §3.1
+//! eight-layer data flow as one runnable serial chain.
 
 pub mod backbone;
 pub mod cognition;
@@ -36,6 +40,7 @@ pub mod hardware;
 pub mod lookahead;
 pub mod lora;
 pub mod meta_controller;
+pub mod pipeline;
 pub mod rule_expert;
 pub mod routing;
 pub mod search_policy;
@@ -50,6 +55,7 @@ pub use hardware::HardwareAdapter;
 pub use lookahead::{Lookahead, OpponentProxy, StyleEncoder};
 pub use lora::{LoraAdapter, LoraBranch, LoraBranches};
 pub use meta_controller::MetaController;
+pub use pipeline::{PaperPipeline, PipelineOutput};
 pub use rule_expert::{RuleExpert, RuleExpertGate};
 pub use routing::FederatedRouter;
 pub use search_policy::SearchPolicy;

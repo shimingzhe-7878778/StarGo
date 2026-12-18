@@ -71,7 +71,10 @@ engine/src/
 │   ├── meta_controller.rs#  元控制器（§4.5：4 层/隐藏 256；Algorithm 8 元学习双环 + 缓冲池 + PSI 收缩 + 熔断）
 │   ├── hardware.rs      #   硬件适配器（cgroups/PSI 抽象，模拟）
 │   ├── drift.rs         #   分布漂移监测（简化 Wasserstein + 学习率缩放）
-│   └── cognition.rs     #   认知校准（冻结评估器 + L_calib）
+│   ├── cognition.rs     #   认知校准（冻结评估器 + L_calib）
+│   └── pipeline.rs      #   论文 §3.1 八层数据流拼接管线（PaperPipeline：可训练模块真实
+│                        #     接线，LoRA/路由/规则专家门/元控制器/稀疏度/微观优化保留
+│                        #     空接口透传不阻断数据流；stage trace 测试逐项断言论文层序）
 ├── search/
 │   ├── mcts.rs          #   MCTS 空壳（f_θ 选择 + g_φ 规则引擎前瞻）
 │   └── lfcs.rs          #   LFCS 无锁并发调度（公告板 + 钉住内存 + 看门狗）

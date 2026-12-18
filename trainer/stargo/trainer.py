@@ -730,12 +730,37 @@ def _save_modules_checkpoint(
     )
 
 
+# The four decoupled EI pipelines (paper §4.3), in canonical order. The
+# optimizer/checkpoint keys match these names.
+PIPELINE_ORDER = ("f_theta", "g_phi", "style_proxy", "d_psi")
+
+
 def train_decoupled(
     cfg: TrainConfig,
     resume_from: Optional[str] = None,
     model_cfg: Optional[ModelConfig] = None,
+    only: Optional[set] = None,
 ) -> dict[str, float]:
-    """Decoupled stage: four independent EI pipelines on the frozen trunk."""
+    """Decoupled stage: four independent EI pipelines on the frozen trunk.
+
+    ``only`` restricts training to a subset of ``PIPELINE_ORDER`` (the guided
+    master script `train_modules.py` uses it for per-module selection): the
+    unselected pipelines keep their loaded weights — their losses are still
+    computed and reported, but excluded from the backward graph and their
+    optimizers never step. ``None`` = all four (the default, full EI round).
+    """
+    active = set(only) if only else set(PIPELINE_ORDER)
+    unknown = active - set(PIPELINE_ORDER)
+    if unknown:
+        raise SystemExit(f"unknown pipeline(s) {sorted(unknown)}; choose from {list(PIPELINE_ORDER)}")
+    if not active:
+        raise SystemExit("no pipeline selected")
+    print(
+        "[pipelines] active EI pipelines: "
+        + ", ".join(k for k in PIPELINE_ORDER if k in active)
+        + ("" if only is None else " (restricted selection)")
+    )
+
     device = cfg.device if torch.cuda.is_available() or cfg.device == "cpu" else "cpu"
     print(f"device: {device}")
     if device == "cuda" and torch.cuda.is_available():
@@ -855,8 +880,12 @@ def train_decoupled(
         logits_d = mods["d_psi"](f_final, tree, agg)
         l_d = policy_kl_loss(logits_d, c0)
 
-        # l_g is already the λ-weighted total tensor (outcome + frozen + anchor)
-        total = l_f + l_g + l_s + l_d
+        # l_g is already the λ-weighted total tensor (outcome + frozen + anchor).
+        # `only` restricts the backward graph to the selected pipelines; the
+        # unselected losses are still reported (monitoring) but contribute
+        # nothing to the gradient.
+        terms = {"f_theta": l_f, "g_phi": l_g, "style_proxy": l_s, "d_psi": l_d}
+        total = sum((terms[k] for k in PIPELINE_ORDER if k in active), start=0.0)
         parts = {
             "f_theta": l_f.item(),
             "g_outcome": g_parts["outcome"],
@@ -892,17 +921,24 @@ def train_decoupled(
                 if resume_batches and batch_idx < resume_batches:
                     continue
                 total, parts = forward_batch(sample)
-                for opt in optimizers.values():
-                    opt.zero_grad(set_to_none=True)
+                for name in PIPELINE_ORDER:
+                    if name in active:
+                        optimizers[name].zero_grad(set_to_none=True)
                 total.backward()
                 if cfg.max_grad_norm > 0:
-                    for opt in optimizers.values():
-                        torch.nn.utils.clip_grad_norm_(
-                            [p for group in opt.param_groups for p in group["params"]],
-                            cfg.max_grad_norm,
-                        )
-                for opt in optimizers.values():
-                    opt.step()
+                    for name in PIPELINE_ORDER:
+                        if name in active:
+                            torch.nn.utils.clip_grad_norm_(
+                                [
+                                    p
+                                    for group in optimizers[name].param_groups
+                                    for p in group["params"]
+                                ],
+                                cfg.max_grad_norm,
+                            )
+                for name in PIPELINE_ORDER:
+                    if name in active:
+                        optimizers[name].step()
                 count += 1
                 seen += sample["input"].shape[0]
                 done_abs = resume_batches + count

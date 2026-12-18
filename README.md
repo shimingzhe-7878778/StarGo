@@ -55,6 +55,19 @@ The launcher auto-calibrates the batch size to fill the VRAM target, runs
 weight EMA (KataGo-style) and gradient clipping, and saves resumable
 checkpoints mid-epoch (Ctrl+C or crash safe).
 
+The decoupled stage (paper §4.3: four independent EI pipelines on the frozen
+trunk — f_θ / g_φ / style+proxy / d_ψ) has a guided master script that lists
+every pipeline (trainable ones plus the retained empty interfaces), walks the
+user through picking one and filling the checkpoint path, and can run a
+hermetic CPU smoke check (forward + backward with gradient-isolation
+assertions, no data or checkpoints touched):
+
+```bash
+python train_modules.py --list                      # enumerate all pipelines
+python train_modules.py                             # guided mode: pick → path → launch
+python train_modules.py --module f_theta --smoke    # hermetic smoke check
+```
+
 ### Play against the model (Rust / GTP)
 
 Two-stage workflow (paper §4.3): the `joint` warmup trains backbone+Titans
