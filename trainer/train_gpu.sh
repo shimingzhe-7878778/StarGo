@@ -74,6 +74,14 @@ EMA_DECAY=${EMA_DECAY:-0.9999}                 # weight EMA decay (0 = off; vali
 WORKERS=${WORKERS:-$(( $(nproc) - 2 ))}
 RESUME=${1:-}                     # "resume" = continue from latest checkpoint
 STARGO_LANG=${STARGO_LANG:-en}    # terminal output language: en (default) or zh (中文)
+# mmap prefetch cache (user directive 2026-12-19): stream-load, release after
+# use, prefetch upcoming archives via mmap. Default lives on the fast internal
+# disk (~/.cache); set CACHE_DIR="" to disable (pure external-disk streaming).
+# Blobs are deleted once each archive is consumed (bounded window); set
+# CACHE_KEEP=1 to retain them across epochs instead.
+CACHE_DIR=${CACHE_DIR:-$HOME/.cache/stargo/npz_blobs}
+CACHE_KEEP=${CACHE_KEEP:-0}
+PREFETCH_WINDOW=${PREFETCH_WINDOW:-2}
 # ----------------------------------------
 
 # say "<english>" "<chinese>" — print a banner/status line in the selected
@@ -113,6 +121,11 @@ say "training:    $EPOCHS epochs, batch auto-calibrated to ${VRAM_TARGET_GB}GB V
 say "cpu:         $(nproc) cores, dataloader workers $WORKERS (nproc-2)" "cpu：        $(nproc) 核，数据加载 workers $WORKERS（nproc-2）"
 say "checkpoints: $CKPT_DIR (interrupt.pt every $CHECKPOINT_BATCHES batches; Ctrl+C saves exact position)" "检查点：     $CKPT_DIR（每 $CHECKPOINT_BATCHES 个 batch 存一次 interrupt.pt；Ctrl+C 保存精确位置）"
 say "log:         $LOG_FILE (mirrored to terminal: one progress line per 10 batches + throughput + VRAM)" "日志：       $LOG_FILE（同步到终端：每 10 个 batch 一行进度 + 吞吐量 + 显存）"
+if [ -n "$CACHE_DIR" ]; then
+    say "data policy: stream + release-after-use + mmap prefetch (cache: $CACHE_DIR, window $PREFETCH_WINDOW$([ "$CACHE_KEEP" = "1" ] && echo ', keep across epochs'))" "数据策略：   流式加载 + 用完释放 + mmap 预读取（缓存：$CACHE_DIR，窗口 $PREFETCH_WINDOW$([ "$CACHE_KEEP" = "1" ] && echo '，跨轮保留')）"
+else
+    say "data policy: pure streaming from external storage (cache disabled)" "数据策略：   纯流式读取外置存储（缓存已禁用）"
+fi
 if [ -n "$RESUME" ] && [ "$RESUME" = "resume" ]; then
     say "mode:        resume from the newest checkpoint under $CKPT_DIR" "模式：       从 $CKPT_DIR 下最新的检查点恢复"
 fi
@@ -155,12 +168,20 @@ if [ "$VAL_MAX_NPZ" -gt 0 ]; then
     DATA_ARGS+=(--val-max-npz "$VAL_MAX_NPZ")
 fi
 
+CACHE_ARGS=()
+if [ -n "$CACHE_DIR" ]; then
+    mkdir -p "$CACHE_DIR"
+    CACHE_ARGS+=(--cache-dir "$CACHE_DIR" --prefetch-window "$PREFETCH_WINDOW")
+    [ "$CACHE_KEEP" = "1" ] && CACHE_ARGS+=(--cache-keep)
+fi
+
 cd "$SCRIPT_DIR"
 PYTHON_GIL=0 "$PYTHON" -u train_stargo.py \
     --mini \
     --lang "$STARGO_LANG" \
     --device cuda \
     --data-dir "$REPO_ROOT/data" \
+    "${CACHE_ARGS[@]}" \
     "${DATA_ARGS[@]}" \
     --epochs "$EPOCHS" \
     --batch-size "$BATCH_SIZE" \

@@ -62,6 +62,28 @@ def parse_args() -> argparse.Namespace:
         help="max .npz per *validation* archive (None = follow --max-npz). Cap the val "
         "set separately on full-data runs to avoid ~30GB extra external-disk reads per epoch",
     )
+    # ---- data loading policy (user directive 2026-12-19) ----
+    p.add_argument(
+        "--cache-dir",
+        type=str,
+        default=None,
+        help="mmap prefetch cache directory (put it on a fast local disk, e.g. ~/.cache/...): "
+        "a background thread extracts soon-to-be-consumed archives into blob+index files and the "
+        "training loop serves members through mmap instead of re-reading the slow external-disk "
+        ".tgz through gzip. Consumed blobs are deleted (bounded window); None = pure streaming",
+    )
+    p.add_argument(
+        "--prefetch-window",
+        type=int,
+        default=2,
+        help="archives prefetched ahead per DataLoader worker (default 2)",
+    )
+    p.add_argument(
+        "--cache-keep",
+        action="store_true",
+        help="keep prefetched blobs on disk for later epochs (default: release each blob "
+        "after its archive is fully consumed — 用完释放)",
+    )
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--epochs", type=int, default=50)
     p.add_argument("--lr", type=float, default=1e-3)
@@ -195,6 +217,9 @@ def main() -> int:
             max_npz=args.max_npz,
             val_fraction=args.val_fraction,
             val_max_npz=args.val_max_npz,
+            cache_dir=args.cache_dir,
+            prefetch_window=args.prefetch_window,
+            cache_keep=args.cache_keep,
             batch_size=args.batch_size,
             epochs=args.epochs,
             learning_rate=args.lr,

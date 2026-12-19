@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import gzip
 import io
+import os
 import tarfile
 from typing import Iterator, Optional
 
@@ -81,3 +82,225 @@ def open_npz(npz_bytes: bytes) -> "object":
     import numpy as np
 
     return np.load(io.BytesIO(npz_bytes))
+
+
+class NpzBlobCache:
+    """Windowed mmap-backed prefetch cache over ``.tgz`` archives.
+
+    User directive (2026-12-19): training data is stream-loaded, released
+    after use, and soon-to-be-consumed data is prefetched via mmap.
+
+    Mechanism: a single background thread extracts each upcoming archive
+    (streaming ``r|gz`` read — bounded memory) into a flat *blob* file
+    (concatenated raw ``.npz`` member bytes) plus a JSON *index*
+    (member name/offset/size) under ``cache_dir`` (put it on a fast local
+    disk; the external archive disk is the slow side). Once an archive's
+    blob is ready, the training loop iterates its members as ``mmap``
+    slices — no second pass over the 880 MB external-disk gzip stream.
+
+    Lifecycle per archive: ``start(paths)`` prefetches the first
+    ``window`` entries; ``member_iter(path)`` waits for that archive's
+    extraction (falling back to direct streaming on any failure) and
+    submits the archive ``window`` ahead; ``release(path)`` deletes the
+    blob+index once the archive has been fully consumed (用完释放 — keeps
+    disk usage bounded to ~window archives per worker) unless
+    ``keep=True``. ``shutdown()`` cancels pending extractions.
+
+    Each DataLoader worker owns a disjoint round-robin shard of the
+    archive list, so workers never collide on cache paths and no locking
+    is needed.
+    """
+
+    def __init__(
+        self,
+        cache_dir: str,
+        window: int = 2,
+        keep: bool = False,
+        max_npz: Optional[int] = None,
+    ) -> None:
+        self.cache_dir = cache_dir
+        self.window = max(1, window)
+        self.keep = keep
+        self.max_npz = max_npz
+        self._paths: list = []
+        self._futures: dict = {}
+        self._extracted: set = set()
+        self._pool = None
+        self._warned = False
+        self._enabled = True
+
+    # -- paths ---------------------------------------------------------------
+
+    def _stem(self, tgz_path: str) -> str:
+        import os
+
+        base = os.path.basename(tgz_path)
+        if base.endswith(".tgz"):
+            base = base[: -len(".tgz")]
+        return os.path.join(self.cache_dir, base)
+
+    def _blob(self, tgz_path: str) -> str:
+        return self._stem(tgz_path) + ".blob"
+
+    def _index(self, tgz_path: str) -> str:
+        return self._stem(tgz_path) + ".idx"
+
+    # -- prefetch thread -----------------------------------------------------
+
+    def start(self, paths) -> None:
+        """Create the worker thread and submit the first ``window`` archives."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.set_paths(paths)
+        try:
+            import os
+
+            os.makedirs(self.cache_dir, exist_ok=True)
+        except OSError as e:
+            self._warn(f"cache_dir unusable ({e}); streaming without prefetch")
+            self._enabled = False
+            return
+        self._pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="npz-prefetch"
+        )
+        for p in self._paths[: self.window]:
+            self._submit(p)
+
+    def _submit(self, path: str) -> None:
+        if not self._enabled or self._pool is None or path in self._futures:
+            return
+        if self.keep and os.path.isfile(self._blob(path)) and os.path.isfile(self._index(path)):
+            return  # already cached from an earlier epoch
+        self._futures[path] = self._pool.submit(self._extract, path)
+
+    def _warn(self, msg: str) -> None:
+        if not self._warned:
+            self._warned = True
+            print(f"[npz-cache] WARNING: {msg}", flush=True)
+
+    def _extract(self, path: str) -> bool:
+        """Stream one archive into blob+index files; True on success."""
+        import json
+        import os
+        import tarfile
+
+        blob_p, idx_p = self._blob(path), self._index(path)
+        if self.keep and os.path.isfile(idx_p) and os.path.isfile(blob_p):
+            return True
+        tmp_b, tmp_i = blob_p + ".partial", idx_p + ".partial"
+        try:
+            entries = []
+            off = 0
+            count = 0
+            with open(tmp_b, "wb") as fb:
+                with tarfile.open(path, mode="r|gz") as tf:
+                    for member in tf:
+                        if not member.isfile() or not member.name.endswith(".npz"):
+                            continue
+                        fobj = tf.extractfile(member)
+                        if fobj is None:
+                            continue
+                        data = fobj.read()  # one ~KB-MB npz at a time — bounded
+                        fb.write(data)
+                        entries.append([member.name, off, len(data)])
+                        off += len(data)
+                        count += 1
+                        if self.max_npz is not None and count >= self.max_npz:
+                            break
+            os.replace(tmp_b, blob_p)
+            with open(tmp_i, "w") as fi:
+                json.dump(entries, fi)
+            os.replace(tmp_i, idx_p)
+            self._extracted.add(path)
+            return True
+        except Exception as e:  # unreadable archive / disk full → fallback
+            for p in (tmp_b, tmp_i):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            self._warn(f"extraction of {path} failed ({e}); falling back to streaming")
+            return False
+
+    # -- consumption ---------------------------------------------------------
+
+    def member_iter(self, path: str, max_npz: Optional[int] = None):
+        """Yield ``(member, npz_bytes)`` via mmap when the blob is ready.
+
+        Blocks until this archive's prefetch finishes (it was submitted at
+        least ``window`` archives ago, so the wait is normally zero), then
+        serves through ``mmap``. On any failure, falls back to the direct
+        streaming reader — training never blocks on the cache.
+        """
+        import json
+        import mmap
+        import os
+
+        if not self._enabled:
+            yield from iter_npz_members(path, max_npz if max_npz is not None else self.max_npz)
+            return
+
+        # Lookahead: keep the pipeline ``window`` archives ahead of `path`.
+        try:
+            i = self._paths.index(path)
+            for j in range(i + 1, min(len(self._paths), i + 1 + self.window)):
+                self._submit(self._paths[j])
+        except (ValueError, AttributeError):
+            pass
+
+        fut = self._futures.pop(path, None)
+        ok = False
+        if fut is not None:
+            try:
+                ok = fut.result()
+            except Exception as e:
+                self._warn(f"prefetch future failed for {path}: {e}")
+        if not (ok and os.path.isfile(self._blob(path)) and os.path.isfile(self._index(path))):
+            yield from iter_npz_members(path, max_npz if max_npz is not None else self.max_npz)
+            return
+
+        limit = max_npz if max_npz is not None else self.max_npz
+        with open(self._blob(path), "rb") as fb:
+            mm = mmap.mmap(fb.fileno(), 0, access=mmap.ACCESS_READ)
+            try:
+                with open(self._index(path)) as fi:
+                    entries = json.load(fi)
+                count = 0
+                for name, off, size in entries:
+                    yield name, mm[off : off + size]  # mmap slice
+                    count += 1
+                    if limit is not None and count >= limit:
+                        break
+            finally:
+                mm.close()
+
+    def set_paths(self, paths) -> None:
+        """Record the worker's archive order (used for lookahead submits)."""
+        self._paths = list(paths)
+
+    # -- teardown ------------------------------------------------------------
+
+    def release(self, path: str) -> None:
+        """用完释放: delete this archive's blob+index after full consumption."""
+        import os
+
+        if self.keep:
+            return
+        for p in (self._blob(path), self._index(path), self._blob(path) + ".partial"):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        self._futures.pop(path, None)
+
+    def shutdown(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
+        self._futures.clear()
+        if not self.keep:
+            # Early-exit hygiene: drop any blob extracted but not yet consumed
+            # so the on-disk window stays bounded (用完释放).
+            for path in list(self._extracted):
+                self.release(path)
+            self._extracted.clear()

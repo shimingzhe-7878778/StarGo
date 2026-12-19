@@ -154,6 +154,9 @@ class StargoDataset(IterableDataset):
         global_dim: int = 19,
         score_dim: int = 842,
         augment: bool = False,
+        cache_dir: Optional[str] = None,
+        prefetch_window: int = 2,
+        cache_keep: bool = False,
     ) -> None:
         super().__init__()
         if not archive_paths:
@@ -164,6 +167,12 @@ class StargoDataset(IterableDataset):
         self.global_dim = global_dim
         self.score_dim = score_dim
         self.augment = augment
+        # Data-loading policy (user directive 2026-12-19): streaming load,
+        # release after use, mmap prefetch of upcoming archives. cache_dir
+        # None = pure streaming (historical behaviour).
+        self.cache_dir = cache_dir
+        self.prefetch_window = prefetch_window
+        self.cache_keep = cache_keep
         # Re-seeded per __iter__ (OS entropy) so parallel workers never share
         # symmetry patterns; KataGo's official loader seeds from os.urandom too.
         self._rng = np.random.default_rng()
@@ -224,15 +233,40 @@ class StargoDataset(IterableDataset):
 
     def __iter__(self) -> Iterator[Dict[str, torch.Tensor]]:
         self._rng = np.random.default_rng()
-        for path in self._archives_for_worker():
-            if not os.path.exists(path):
-                raise FileNotFoundError(f"archive not found: {path}")
-            for member, npz_bytes in _tgz.iter_npz_members(path, self.max_npz):
-                with _tgz.open_npz(npz_bytes) as npz:
-                    for sample in self._decode_npz(npz, member):
-                        if self.augment:
-                            sample = apply_random_symmetry(sample, self._rng)
-                        yield sample
+        paths = self._archives_for_worker()
+        cache: Optional[_tgz.NpzBlobCache] = None
+        if self.cache_dir:
+            cache = _tgz.NpzBlobCache(
+                self.cache_dir,
+                window=self.prefetch_window,
+                keep=self.cache_keep,
+                max_npz=self.max_npz,
+            )
+            cache.start(paths)
+        path: Optional[str] = None
+        try:
+            for path in paths:
+                if not os.path.exists(path):
+                    raise FileNotFoundError(f"archive not found: {path}")
+                if cache is not None:
+                    # mmap-backed prefetch (falls back to streaming on any
+                    # cache failure — training never blocks on the cache).
+                    members = cache.member_iter(path)
+                else:
+                    members = _tgz.iter_npz_members(path, self.max_npz)
+                for member, npz_bytes in members:
+                    with _tgz.open_npz(npz_bytes) as npz:
+                        for sample in self._decode_npz(npz, member):
+                            if self.augment:
+                                sample = apply_random_symmetry(sample, self._rng)
+                            yield sample
+                if cache is not None:
+                    cache.release(path)  # 用完释放: bounded disk window
+        finally:
+            if cache is not None:
+                if path is not None:
+                    cache.release(path)  # early exit: drop the in-flight blob
+                cache.shutdown()
 
 
 def discover_archives(data_dir: str) -> List[str]:
@@ -249,6 +283,9 @@ def build_datasets(
     num_planes: int = 22,
     global_dim: int = 19,
     score_dim: int = 842,
+    cache_dir: Optional[str] = None,
+    prefetch_window: int = 2,
+    cache_keep: bool = False,
 ) -> tuple[StargoDataset, StargoDataset]:
     """Split archives by day: last ``val_fraction`` -> val, the rest -> train.
 
@@ -273,7 +310,15 @@ def build_datasets(
     if not train_archives:
         train_archives = archives[:1]
 
-    common = dict(max_npz=max_npz, num_planes=num_planes, global_dim=global_dim, score_dim=score_dim)
+    common = dict(
+        max_npz=max_npz,
+        num_planes=num_planes,
+        global_dim=global_dim,
+        score_dim=score_dim,
+        cache_dir=cache_dir,
+        prefetch_window=prefetch_window,
+        cache_keep=cache_keep,
+    )
     # Augmentation policy (user decision 2026-12-11): random D4 symmetries
     # (flips + rotations) on the training set ONLY — no hash-based
     # generalisation, no local matching, nothing else. Validation stays

@@ -352,6 +352,9 @@ def build_cfg(args, stage: str) -> TrainConfig:
         max_npz=args.max_npz,
         val_fraction=0.1,
         val_max_npz=args.val_max_npz,
+        cache_dir=getattr(args, "cache_dir", None),
+        prefetch_window=getattr(args, "prefetch_window", 2),
+        cache_keep=getattr(args, "cache_keep", False),
         batch_size=args.batch_size,
         epochs=args.epochs,
         learning_rate=args.lr,
@@ -532,6 +535,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-files", type=int, default=0, help="archives to use (0 = all)")
     p.add_argument("--max-npz", type=int, default=None)
     p.add_argument("--val-max-npz", type=int, default=None)
+    p.add_argument("--cache-dir", type=str, default=None,
+                   help="mmap prefetch cache directory (fast local disk recommended); "
+                        "None = pure streaming")
+    p.add_argument("--prefetch-window", type=int, default=2,
+                   help="archives prefetched ahead per worker")
+    p.add_argument("--cache-keep", action="store_true",
+                   help="keep prefetched blobs across epochs (default: release after use)")
     p.add_argument("--epochs", type=int, default=1)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--lr", type=float, default=1e-3)

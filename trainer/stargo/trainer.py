@@ -490,6 +490,9 @@ def train(
         max_files=cfg.max_files,
         max_npz=cfg.max_npz,
         val_max_npz=cfg.val_max_npz,
+        cache_dir=cfg.cache_dir,
+        prefetch_window=cfg.prefetch_window,
+        cache_keep=cfg.cache_keep,
     )
     # persistent_workers keeps the worker processes (and their tar/gzip
     # streams) alive across epochs — without it every epoch re-pays the full
@@ -1006,6 +1009,9 @@ def train_decoupled(
         max_files=cfg.max_files,
         max_npz=cfg.max_npz,
         val_max_npz=cfg.val_max_npz,
+        cache_dir=cfg.cache_dir,
+        prefetch_window=cfg.prefetch_window,
+        cache_keep=cfg.cache_keep,
     )
     common_loader: dict = {}
     if cfg.num_workers > 0:

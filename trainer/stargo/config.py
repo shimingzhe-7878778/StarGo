@@ -39,6 +39,18 @@ class TrainConfig:
     # stream ~157 GB/epoch from external storage; an uncapped val pass would
     # add ~30 GB of reads per epoch for a metric nobody acts on mid-run.
     val_max_npz: Optional[int] = None
+    # ---- Data loading policy (user directive 2026-12-19) ----
+    # Streaming load, release after use, mmap prefetch of upcoming data.
+    # cache_dir enables the blob prefetch cache (see data/tgz.py
+    # NpzBlobCache): a background thread extracts soon-to-be-consumed
+    # archives into blob+index files on a fast local disk; the training
+    # loop then serves members through mmap instead of re-reading the slow
+    # external-disk .tgz through gzip. Consumed blobs are deleted (window
+    # stays bounded); cache_keep=True retains them for later epochs.
+    # None = disabled (pure streaming, the historical behaviour).
+    cache_dir: Optional[str] = None
+    prefetch_window: int = 2  # archives prefetched ahead per worker
+    cache_keep: bool = False  # False = release each blob after use
 
     # Optimisation (paper §4.5)
     batch_size: int = 64
