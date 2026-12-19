@@ -175,7 +175,24 @@ def train_epoch(
         )
     for batch_idx, sample in enumerate(loader):
         if resume_batches and batch_idx < resume_batches:
-            continue  # already trained before the interrupt; skip without logging
+            # Replay-skip progress: this phase re-reads and decodes the
+            # already-trained prefix (tens of minutes on full data) — surface
+            # it so the run is never mistaken for a hang (2026-12-19: the
+            # silent skip was Ctrl+C'd twice).
+            step = max(1, resume_batches // 40)
+            if batch_idx and batch_idx % step == 0:
+                print(
+                    T(
+                        f"  [skip] {batch_idx}/{resume_batches} batches "
+                        f"({100.0 * batch_idx / resume_batches:.0f}%) — replaying "
+                        "data, no training compute",
+                        f"  [跳过] {batch_idx}/{resume_batches} 个 batch"
+                        f"（{100.0 * batch_idx / resume_batches:.0f}%）——"
+                        "回放数据中，不做训练计算",
+                    ),
+                    flush=True,
+                )
+            continue  # already trained before the interrupt
         planes = sample["input"].to(device)
         global_feats = sample["global"].to(device)
         policy_target = sample["policy_target"].to(device)
@@ -339,16 +356,98 @@ def save_checkpoint(
     torch.save(payload, path)
 
 
+def _refine_toward_target(fitting, target, upper, probe, log=None):
+    """Phase-2 refinement: the largest batch whose *probed* peak fits target.
+
+    The doubling grid is coarse — when the largest fitting probe is still
+    under the VRAM target (the common case: 2048 fits at 16.1 GB of a 20 GB
+    target while 4096 needs ~32 GB and OOMs), settling for ``best * 0.85``
+    leaves ~25 % of the target unused (user report 2026-12-19: "显存明明很
+    充裕，却判断不够"). This helper closes the gap:
+
+    1. linear-interpolate peak(batch) from the two largest fitting probes
+       (activation memory is near-linear in batch; the intercept absorbs the
+       fixed model/optimizer overhead) and verify the estimate with a probe;
+    2. binary-search the remaining bracket ``(best, upper)`` to a ~3 %
+       tolerance, so the result is always probe-verified, never estimated.
+
+    Args:
+        fitting: ``[(batch, peak_bytes), ...]`` probes within the target, in
+            increasing batch order (non-empty).
+        target: peak-bytes ceiling to fill toward.
+        upper: smallest batch known NOT to fit (OOM or peak > target), or
+            None when the grid never hit one (nothing to refine toward).
+        probe: ``probe(b) -> peak_bytes``; raises RuntimeError containing
+            "out of memory" like the CUDA allocator.
+        log: optional ``log(batch, peak_bytes)`` callback for probe lines.
+
+    Returns:
+        ``(best_batch, best_peak_bytes)`` — probe-verified largest fitter.
+    """
+    if log is None:
+        def log(_b, _p):
+            return None
+
+    best, best_peak = fitting[-1]
+    if upper is None or upper <= best:
+        return best, best_peak
+
+    def _try(b: int):
+        try:
+            peak = probe(b)
+        except RuntimeError as e:
+            if "out of memory" not in str(e).lower():
+                raise
+            peak = float("inf")
+        log(b, peak)
+        return peak
+
+    # 1. Linear-model estimate toward the target, verified by a real probe.
+    if len(fitting) >= 2:
+        (b1, p1), (b0, p0) = fitting[-1], fitting[-2]
+        slope = (p1 - p0) / (b1 - b0)
+        if slope > 0:
+            intercept = p1 - slope * b1
+            b_est = max(best + 1, min(int((target - intercept) / slope), upper - 1))
+            peak = _try(b_est)
+            if peak <= target:
+                best, best_peak = b_est, peak
+            else:
+                upper = b_est
+
+    # 2. Binary search the bracket; `lo` only ever moves onto probe-verified
+    #    fitters, so the result never exceeds the true maximum.
+    lo, hi, lo_peak = best, upper, best_peak
+    while hi - lo > max(8, lo // 32):
+        mid = (lo + hi) // 2
+        peak = _try(mid)
+        if peak <= target:
+            lo, lo_peak = mid, peak
+        else:
+            hi = mid
+    return lo, lo_peak
+
+
 def calibrate_batch_size(
     model: nn.Module, mc: ModelConfig, cfg: TrainConfig, device: str
 ) -> int:
     """Find the largest batch size that fits the VRAM target via probe runs.
 
-    Doubling search from 16: each probe does a real forward+backward+optimizer
-    step on dummy data (so AdamW state allocations count too), measures peak
-    CUDA memory, and stops at the first size that exceeds the target or OOMs.
-    The chosen size applies a 0.85 safety factor against fragmentation and
-    real-batch variance. GPU-only; other devices return the configured size.
+    Two-phase search (2026-12-19 fix — the old single doubling grid stopped
+    at the first OOM and applied 0.85 to the last fitting probe, leaving ~25 %
+    of the 20 GB target unused even with plenty of VRAM free):
+
+    * Phase 1 — doubling from 16: each probe does a real
+      forward+backward+optimizer step on dummy data (so AdamW state
+      allocations count too), measures peak CUDA memory, and records the
+      first size that exceeds the target or OOMs as the bracket's upper end.
+    * Phase 2 — refine toward the target (``_refine_toward_target``): linear
+      interpolation + probe-verified binary search finds the *actual* largest
+      fitter instead of a grid artifact.
+
+    The final size applies a 0.95 safety factor (fragmentation margin over
+    long runs; the probe already verified the fit against the target).
+    GPU-only; other devices return the configured size.
     """
     if device != "cuda" or not torch.cuda.is_available():
         return cfg.batch_size
@@ -390,19 +489,33 @@ def calibrate_batch_size(
         opt.zero_grad(set_to_none=True)
         return torch.cuda.max_memory_allocated()
 
-    best = 0
+    def log_probe(b: int, peak: float) -> None:
+        print(
+            T(
+                f"[auto-batch] refine probe {b}: peak {peak / 2**30:.1f}GB "
+                f"({'fits' if peak <= target else 'exceeds'} the target)",
+                f"[自动批大小] 精调探测 {b}：峰值 {peak / 2**30:.1f}GB"
+                f"（{'未超' if peak <= target else '超过'}目标）",
+            ),
+            flush=True,
+        )
+
+    # ---- Phase 1: doubling grid ----
+    fitting: list = []  # (batch, peak) probes within the target
+    upper: Optional[int] = None  # smallest size known not to fit
     b = 16
-    while b <= 8192:
+    while b <= 1 << 20:  # sanity guard; the target/OOM always binds far earlier
         try:
             peak = probe(b)
         except RuntimeError as e:
             if "out of memory" not in str(e).lower():
                 raise
             print(
-                T(f"[auto-batch] OOM at batch {b}, stopping search",
-                  f"[自动批大小] batch {b} 显存不足（OOM），停止探测"),
+                T(f"[auto-batch] OOM at batch {b}, doubling grid done",
+                  f"[自动批大小] batch {b} 显存不足（OOM），倍增探测结束"),
                 flush=True,
             )
+            upper = b
             break
         print(
             T(f"[auto-batch] batch {b}: peak {peak / 2**30:.1f}GB",
@@ -410,20 +523,24 @@ def calibrate_batch_size(
             flush=True,
         )
         if peak > target:
+            upper = b
             break
-        best = b
+        fitting.append((b, peak))
         b *= 2
 
-    if best == 0:
+    if not fitting:
         raise RuntimeError(
             f"cannot fit even batch 16 within the {target / 2**30:.1f}GB VRAM target; "
             "free GPU memory or lower --vram-target-gb"
         )
-    final = max(8, int(best * 0.85))
+
+    # ---- Phase 2: refine toward the target (probe-verified) ----
+    best, _best_peak = _refine_toward_target(fitting, target, upper, probe, log=log_probe)
+    final = max(8, int(best * 0.95))
     if cfg.max_batch > 0 and final > cfg.max_batch:
-        # Filling VRAM with batch size trades away optimizer steps: batch 1740
-        # gives ~70 steps/epoch on the 32-archive slice, which plateaus the
-        # loss. --max-batch caps it when step count matters more than VRAM.
+        # Filling VRAM with batch size trades away optimizer steps: huge
+        # batches give few steps/epoch on small data slices, which plateaus
+        # the loss. --max-batch caps it when step count matters more than VRAM.
         print(
             T(
                 f"[auto-batch] capping {final} -> {cfg.max_batch} (--max-batch); "
@@ -437,9 +554,11 @@ def calibrate_batch_size(
     torch.cuda.empty_cache()
     print(
         T(
-            f"[auto-batch] chosen batch_size={final} (largest fitting probe {best}, "
-            f"safety 0.85)",
-            f"[自动批大小] 选定 batch_size={final}（最大可容纳探测值 {best}，安全系数 0.85）",
+            f"[auto-batch] chosen batch_size={final} (refined toward the "
+            f"{target / 2**30:.1f}GB target; largest probe-verified fit {best}, "
+            f"safety 0.95)",
+            f"[自动批大小] 选定 batch_size={final}（向 {target / 2**30:.1f}GB 目标精调；"
+            f"探测验证的最大可容纳值 {best}，安全系数 0.95）",
         ),
         flush=True,
     )
@@ -1157,6 +1276,20 @@ def train_decoupled(
             done_abs = resume_batches
             for batch_idx, sample in enumerate(train_loader):
                 if resume_batches and batch_idx < resume_batches:
+                    # Replay-skip progress (same rationale as the joint loop).
+                    step = max(1, resume_batches // 40)
+                    if batch_idx and batch_idx % step == 0:
+                        print(
+                            T(
+                                f"  [skip] {batch_idx}/{resume_batches} batches "
+                                f"({100.0 * batch_idx / resume_batches:.0f}%) — replaying "
+                                "data, no training compute",
+                                f"  [跳过] {batch_idx}/{resume_batches} 个 batch"
+                                f"（{100.0 * batch_idx / resume_batches:.0f}%）——"
+                                "回放数据中，不做训练计算",
+                            ),
+                            flush=True,
+                        )
                     continue
                 total, parts = forward_batch(sample)
                 for name in PIPELINE_ORDER:
