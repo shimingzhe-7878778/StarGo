@@ -73,7 +73,15 @@ EMA_DECAY=${EMA_DECAY:-0.9999}                 # weight EMA decay (0 = off; vali
 # bottleneck is external-disk decompression)
 WORKERS=${WORKERS:-$(( $(nproc) - 2 ))}
 RESUME=${1:-}                     # "resume" = continue from latest checkpoint
+STARGO_LANG=${STARGO_LANG:-en}    # terminal output language: en (default) or zh (中文)
 # ----------------------------------------
+
+# say "<english>" "<chinese>" — print a banner/status line in the selected
+# language (STARGO_LANG). Numeric training progress comes from the Python side
+# (passed --lang "$STARGO_LANG"); this covers the shell's own messages.
+say() {
+    if [ "$STARGO_LANG" = "zh" ]; then printf '%s\n' "$2"; else printf '%s\n' "$1"; fi
+}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
@@ -87,40 +95,40 @@ mkdir -p "$CKPT_DIR" "$LOG_DIR"
 
 ARCHIVE_COUNT=$(ls "$REPO_ROOT/data"/*.tgz 2>/dev/null | wc -l)
 
-echo "=== STARGO GPU training ==="
-echo "model:      mini (paper scale, backbone ~25.4M, total 27.6M)"
+say "=== STARGO GPU training ===" "=== STARGO GPU 训练 ==="
+say "model:       mini (paper scale, backbone ~25.4M, total 27.6M)" "模型：       mini（论文尺度，主干约 25.4M，总计 27.6M）"
 if [ "$MAX_FILES" -eq 0 ]; then
-    echo "data:       all $ARCHIVE_COUNT archives x all npz each (val = last 10% of archives)"
-    echo "            ⚠ full data ≈ ${ARCHIVE_COUNT}×879MB streamed+decompressed from external"
-    echo "              storage; one epoch takes days. Ctrl+C anytime saves interrupt.pt;"
-    echo "              resume with: bash trainer/train_gpu.sh resume"
+    say "data:        all $ARCHIVE_COUNT archives x all npz each (val = last 10% of archives)" "数据：       全部 $ARCHIVE_COUNT 个归档 × 每个取全部 npz（验证 = 最后 10% 归档）"
+    say "             ⚠ full data ≈ ${ARCHIVE_COUNT}×879MB streamed+decompressed from external" "             ⚠ 全量数据 ≈ ${ARCHIVE_COUNT}×879MB，需从外置存储流式读取+解压；"
+    say "               storage; one epoch takes days. Ctrl+C anytime saves interrupt.pt;" "               一个 epoch 要数天。随时 Ctrl+C 都会保存 interrupt.pt；"
+    say "               resume with: bash trainer/train_gpu.sh resume" "               恢复命令：bash trainer/train_gpu.sh resume"
 else
-    echo "data:       first $MAX_FILES archives (of $ARCHIVE_COUNT)"
+    say "data:        first $MAX_FILES archives (of $ARCHIVE_COUNT)" "数据：       前 $MAX_FILES 个归档（共 $ARCHIVE_COUNT 个）"
 fi
 if [ "$MAX_NPZ" -gt 0 ]; then
-    echo "            first $MAX_NPZ npz per archive"
+    say "             first $MAX_NPZ npz per archive" "             每个归档取前 $MAX_NPZ 个 npz"
 fi
-echo "validation: at most $VAL_MAX_NPZ npz per archive (0 = unlimited)"
-echo "training:   $EPOCHS epochs, batch auto-calibrated to ${VRAM_TARGET_GB}GB VRAM target, lr $LR (polynomial), grad-clip $MAX_GRAD_NORM, EMA $EMA_DECAY, TF32 on"
-echo "cpu:        $(nproc) cores, dataloader workers $WORKERS (nproc-2)"
-echo "checkpoints: $CKPT_DIR (interrupt.pt every $CHECKPOINT_BATCHES batches; Ctrl+C saves exact position)"
-echo "log:        $LOG_FILE (mirrored to terminal: one progress line per 10 batches + throughput + VRAM)"
+say "validation:  at most $VAL_MAX_NPZ npz per archive (0 = unlimited)" "验证：       每个归档至多 $VAL_MAX_NPZ 个 npz（0 = 不限）"
+say "training:    $EPOCHS epochs, batch auto-calibrated to ${VRAM_TARGET_GB}GB VRAM target, lr $LR (polynomial), grad-clip $MAX_GRAD_NORM, EMA $EMA_DECAY, TF32 on" "训练：       $EPOCHS 轮，batch 自动标定至 ${VRAM_TARGET_GB}GB 显存目标，lr $LR（多项式），梯度裁剪 $MAX_GRAD_NORM，EMA $EMA_DECAY，TF32 开"
+say "cpu:         $(nproc) cores, dataloader workers $WORKERS (nproc-2)" "cpu：        $(nproc) 核，数据加载 workers $WORKERS（nproc-2）"
+say "checkpoints: $CKPT_DIR (interrupt.pt every $CHECKPOINT_BATCHES batches; Ctrl+C saves exact position)" "检查点：     $CKPT_DIR（每 $CHECKPOINT_BATCHES 个 batch 存一次 interrupt.pt；Ctrl+C 保存精确位置）"
+say "log:         $LOG_FILE (mirrored to terminal: one progress line per 10 batches + throughput + VRAM)" "日志：       $LOG_FILE（同步到终端：每 10 个 batch 一行进度 + 吞吐量 + 显存）"
 if [ -n "$RESUME" ] && [ "$RESUME" = "resume" ]; then
-    echo "mode:       resume from the newest checkpoint under $CKPT_DIR"
+    say "mode:        resume from the newest checkpoint under $CKPT_DIR" "模式：       从 $CKPT_DIR 下最新的检查点恢复"
 fi
 
 # ---------- Pre-flight: GPU VRAM ----------
 if command -v nvidia-smi >/dev/null 2>&1; then
     FREE_MB="$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -1 | tr -d ' ')"
-    echo "GPU free VRAM: ${FREE_MB} MiB"
+    say "GPU free VRAM: ${FREE_MB} MiB" "GPU 空闲显存：${FREE_MB} MiB"
     if [ "$FREE_MB" -lt 6000 ]; then
-        echo "WARNING: free VRAM < 6GB — something (e.g. llama-server) may still be running."
-        echo "This script never kills processes — close VRAM consumers yourself, or cancel with EPOCHS=0 bash $0."
-        echo "Continuing in 5s anyway (PyTorch will error out if VRAM is truly insufficient)..."
+        say "WARNING: free VRAM < 6GB — something (e.g. llama-server) may still be running." "警告：空闲显存 < 6GB——可能仍有程序（如 llama-server）在占用。"
+        say "This script never kills processes — close VRAM consumers yourself, or cancel with EPOCHS=0 bash $0." "本脚本绝不会杀进程——请自行关闭显存占用方，或用 EPOCHS=0 bash $0 取消。"
+        say "Continuing in 5s anyway (PyTorch will error out if VRAM is truly insufficient)..." "5 秒后继续（若显存确实不足，PyTorch 会报错）..."
         sleep 5
     fi
 else
-    echo "WARNING: nvidia-smi not found"
+    say "WARNING: nvidia-smi not found" "警告：未找到 nvidia-smi"
 fi
 
 # ---------- Training ----------
@@ -131,10 +139,10 @@ RESUME_ARG=()
 if [ "$RESUME" = "resume" ]; then
     LATEST_CKPT="$(ls -t "$CKPT_DIR"/interrupt.pt "$CKPT_DIR"/epoch_*.pt "$CKPT_DIR"/best.pt 2>/dev/null | head -1 || true)"
     if [ -n "$LATEST_CKPT" ]; then
-        echo "resuming from: $LATEST_CKPT"
+        say "resuming from: $LATEST_CKPT" "从以下检查点恢复：$LATEST_CKPT"
         RESUME_ARG=(--resume "$LATEST_CKPT")
     else
-        echo "no resumable checkpoint found under $CKPT_DIR — training from scratch"
+        say "no resumable checkpoint found under $CKPT_DIR — training from scratch" "在 $CKPT_DIR 下未找到可恢复的检查点——从头开始训练"
     fi
 fi
 
@@ -150,6 +158,7 @@ fi
 cd "$SCRIPT_DIR"
 PYTHON_GIL=0 "$PYTHON" -u train_stargo.py \
     --mini \
+    --lang "$STARGO_LANG" \
     --device cuda \
     --data-dir "$REPO_ROOT/data" \
     "${DATA_ARGS[@]}" \
@@ -174,27 +183,27 @@ TRAIN_STATUS=${PIPESTATUS[0]}
 
 if [ "$TRAIN_STATUS" -eq 130 ]; then
     echo ""
-    echo "⏹ Training interrupted (Ctrl+C)."
+    say "⏹ Training interrupted (Ctrl+C)." "⏹ 训练已中断（Ctrl+C）。"
     if [ -f "$CKPT_DIR/interrupt.pt" ]; then
-        echo "  interrupt.pt saved (exact batch position + optimizer state; resume replay-skips consumed batches)."
+        say "  interrupt.pt saved (exact batch position + optimizer state; resume replay-skips consumed batches)." "  已保存 interrupt.pt（精确 batch 位置 + 优化器状态；恢复时会回放跳过已训练 batch）。"
     else
-        echo "  no trained batch yet — no interrupt checkpoint saved."
+        say "  no trained batch yet — no interrupt checkpoint saved." "  尚未训练任何 batch——未保存中断检查点。"
     fi
-    echo "  log: $LOG_FILE"
-    echo "  resume: bash trainer/train_gpu.sh resume"
+    say "  log: $LOG_FILE" "  日志：$LOG_FILE"
+    say "  resume: bash trainer/train_gpu.sh resume" "  恢复：bash trainer/train_gpu.sh resume"
     exit 130
 fi
 
 if [ "$TRAIN_STATUS" -ne 0 ]; then
     echo ""
-    echo "✗ training failed (exit $TRAIN_STATUS), log: $LOG_FILE"
-    echo "  resume from the newest checkpoint with: bash trainer/train_gpu.sh resume"
+    say "✗ training failed (exit $TRAIN_STATUS), log: $LOG_FILE" "✗ 训练失败（退出码 $TRAIN_STATUS），日志：$LOG_FILE"
+    say "  resume from the newest checkpoint with: bash trainer/train_gpu.sh resume" "  用以下命令从最新检查点恢复：bash trainer/train_gpu.sh resume"
     exit "$TRAIN_STATUS"
 fi
 
 # ---------- Post-training: export weights + Rust bridge verification ----------
 echo ""
-echo "=== exporting trained head weights → safetensors ==="
+say "=== exporting trained head weights → safetensors ===" "=== 导出已训练头权重 → safetensors ==="
 PYTHON_GIL=0 "$PYTHON" -u export_weights.py \
     --variant mini \
     --checkpoint "$CKPT_DIR/best.pt" \
@@ -202,12 +211,12 @@ PYTHON_GIL=0 "$PYTHON" -u export_weights.py \
     2>&1 | tee -a "$LOG_FILE"
 
 echo ""
-echo "=== Rust weight-bridge verification ==="
+say "=== Rust weight-bridge verification ===" "=== Rust 权重桥验证 ==="
 ( cd "$REPO_ROOT/engine" && cargo run --quiet -- \
     --verify-weights --weights "$CKPT_DIR/stargo_heads.safetensors" ) 2>&1 | tee -a "$LOG_FILE"
 
 echo ""
-echo "✓ all done. artifacts:"
-echo "  checkpoints:  $CKPT_DIR/ (best.pt + epoch_*.pt)"
-echo "  safetensors:  $CKPT_DIR/stargo_heads.safetensors"
-echo "  log:          $LOG_FILE"
+say "✓ all done. artifacts:" "✓ 全部完成。产物："
+say "  checkpoints:  $CKPT_DIR/ (best.pt + epoch_*.pt)" "  检查点：      $CKPT_DIR/（best.pt + epoch_*.pt）"
+say "  safetensors:  $CKPT_DIR/stargo_heads.safetensors" "  safetensors： $CKPT_DIR/stargo_heads.safetensors"
+say "  log:          $LOG_FILE" "  日志：        $LOG_FILE"

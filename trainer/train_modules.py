@@ -57,6 +57,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).parent))
 
 from stargo.config import TrainConfig
+from stargo.i18n import T, set_lang
 from stargo.losses import hybrid_value_loss, policy_kl_loss, total_loss
 from stargo.models import (
     STARGO,
@@ -80,68 +81,85 @@ PIPELINES: dict[str, dict] = {
     "joint": {
         "paper": "Pipeline 1 (§4.3)",
         "desc": "frozen-backbone warmup: backbone+Titans+heads as one model",
+        "zh": "冻结主干热身：backbone+Titans+三头作为单一模型训练",
         "status": "TRAINABLE",
         "stage": "joint",
     },
     "f_theta": {
         "paper": "Pipeline 2 (§3.4, §4.3)",
         "desc": "search policy f_θ — KL on the normalised visit distribution",
+        "zh": "搜索策略 f_θ——对归一化访问分布做 KL",
         "status": "TRAINABLE",
         "stage": "modules",
     },
     "g_phi": {
         "paper": "Pipeline 3 (§3.4.2, §4.3)",
         "desc": "look-ahead evaluator g_φ — hybrid supervision (outcome+frozen+anchor)",
+        "zh": "前瞻评估 g_φ——混合监督（结果+冻结+锚点）",
         "status": "TRAINABLE",
         "stage": "modules",
     },
     "style_proxy": {
         "paper": "Pipeline 3a (§3.4.1, §4.3)",
         "desc": "style encoder + opponent proxy pre-training (KL on C1 + value term)",
+        "zh": "风格编码器+对手代理预训练（对 C1 做 KL + 价值项）",
         "status": "TRAINABLE",
         "stage": "modules",
     },
     "d_psi": {
         "paper": "Pipeline 4 (§3.4, §4.3)",
         "desc": "decision network d_ψ — aggregated decision input, KL on C0",
+        "zh": "决策网络 d_ψ——聚合决策输入，对 C0 做 KL",
         "status": "TRAINABLE",
         "stage": "modules",
     },
     "lora": {
         "paper": "Pipeline 5 (§3.5, §4.4)",
         "desc": "LoRA×5 style branches",
+        "zh": "LoRA×5 风格分支",
         "status": "EMPTY",
         "note": "no self-play evolution data yet — identity F_adapt in the Rust pipeline",
+        "note_zh": "尚无自博弈进化数据——Rust 管线中 F_adapt 为恒等",
     },
     "titans": {
         "paper": "Pipeline 6 (§3.2, Algorithm 1)",
         "desc": "Titans memory non-saturated-neuron updates",
+        "zh": "Titans 记忆非饱和神经元更新",
         "status": "EMPTY",
         "note": "Titans itself trains inside Pipeline 1 (joint); the neuron-level pipeline is deferred",
+        "note_zh": "Titans 本身在 Pipeline 1（joint）内训练；神经元级管线延后",
     },
     "routing": {
         "paper": "Pipeline 7 (§3.6, Algorithm 2)",
         "desc": "federated router (offline base + online adaptation)",
+        "zh": "联邦路由器（离线基+在线适配）",
         "status": "EMPTY",
         "note": "no branch win-rate data yet — uniform weights in the Rust pipeline",
+        "note_zh": "尚无分支胜率数据——Rust 管线中使用均匀权重",
     },
     "meta": {
         "paper": "Pipeline 8 (§3.11, Algorithm 8)",
         "desc": "meta-controller over randomized hardware tasks",
+        "zh": "随机化硬件任务上的元控制器",
         "status": "EMPTY",
         "note": "no randomized hardware tasks yet — approve-all in the Rust pipeline",
+        "note_zh": "尚无随机化硬件任务——Rust 管线中为全部放行",
     },
     "rule_expert": {
         "paper": "Pipeline 9 (§3.5.2, Algorithm 3)",
         "desc": "rule-expert compliance gate (offline synthetic-data training)",
+        "zh": "规则专家合规门（离线合成数据训练）",
         "status": "EMPTY",
         "note": "no synthetic rule data yet — the Rule Engine hard check carries the guarantee",
+        "note_zh": "尚无合成规则数据——由规则引擎硬检查承担保证",
     },
     "cognition": {
         "paper": "§3.8–§3.10 (Algorithm 9/10)",
         "desc": "cognitive calibration + sparsity awareness + drift monitoring",
+        "zh": "认知校准+稀疏度感知+漂移监测",
         "status": "EMPTY",
         "note": "auxiliary mechanisms — pass-through in the Rust pipeline",
+        "note_zh": "辅助机制——Rust 管线中透传",
     },
 }
 
@@ -156,12 +174,31 @@ PIPELINE_MODULES = {
 
 
 def print_table() -> None:
-    print("=== STARGO training pipelines (paper §4.3) ===")
-    print(f"{'key':<12} {'paper':<26} {'status':<10} description")
+    print(
+        T(
+            "=== STARGO training pipelines (paper §4.3) ===",
+            "=== STARGO 训练管线（论文 §4.3） ===",
+        )
+    )
+    print(
+        T(
+            f"{'key':<12} {'paper':<26} {'status':<10} description",
+            f"{'管线键':<10} {'论文':<24} {'状态':<8} 描述",
+        )
+    )
     for name, info in PIPELINES.items():
-        print(f"{name:<12} {info['paper']:<26} {info['status']:<10} {info['desc']}")
+        print(
+            f"{name:<12} {info['paper']:<26} {info['status']:<10} "
+            f"{T(info['desc'], info['zh'])}"
+        )
         if info["status"] == "EMPTY":
-            print(f"{'':<12} {'':<26} {'':<10} └─ retained empty interface: {info['note']}")
+            print(
+                f"{'':<12} {'':<26} {'':<10} └─ "
+                + T(
+                    f"retained empty interface: {info['note']}",
+                    f"保留空接口：{info['note_zh']}",
+                )
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -208,16 +245,25 @@ def smoke_check(name: str) -> int:
         missing = [n for n, p in model.named_parameters() if p.grad is None]
         assert not missing, f"joint smoke: parameters without gradient: {missing[:5]}"
         print(
-            f"[smoke] joint: loss={loss.item():.4f} finite ✓ "
-            f"(pol={parts['policy']:.3f} val={parts['value']:.3f} scr={parts['score']:.3f}) | "
-            f"all {len(list(model.parameters()))} param tensors trained ✓"
+            T(
+                f"[smoke] joint: loss={loss.item():.4f} finite ✓ "
+                f"(pol={parts['policy']:.3f} val={parts['value']:.3f} scr={parts['score']:.3f}) | "
+                f"all {len(list(model.parameters()))} param tensors trained ✓",
+                f"[冒烟] joint：loss={loss.item():.4f} 有限 ✓ "
+                f"(pol={parts['policy']:.3f} val={parts['value']:.3f} scr={parts['score']:.3f}) | "
+                f"全部 {len(list(model.parameters()))} 个参数张量均参与训练 ✓",
+            )
         )
         return 0
 
     if name not in PIPELINE_MODULES:
         raise SystemExit(
-            f"--smoke covers the trainable decoupled pipelines "
-            f"({', '.join(PIPELINE_MODULES)}); '{name}' is an empty interface"
+            T(
+                f"--smoke covers the trainable decoupled pipelines "
+                f"({', '.join(PIPELINE_MODULES)}); '{name}' is an empty interface",
+                f"--smoke 仅覆盖可训练的解耦管线（{', '.join(PIPELINE_MODULES)}）；"
+                f"'{name}' 是保留的空接口",
+            )
         )
 
     # Frozen tiny trunk (Pipeline-1 output stand-in) + all five modules.
@@ -282,9 +328,14 @@ def smoke_check(name: str) -> int:
     assert not own_nonfinite, f"non-finite gradients in selected pipeline: {own_nonfinite[:5]}"
 
     print(
-        f"[smoke] {name}: loss={loss.item():.4f} finite ✓ | "
-        f"trunk grads: none ✓ | other-module grads: none ✓ | "
-        f"{name} grads: present & finite ✓ (gradient isolation, §4.1)"
+        T(
+            f"[smoke] {name}: loss={loss.item():.4f} finite ✓ | "
+            f"trunk grads: none ✓ | other-module grads: none ✓ | "
+            f"{name} grads: present & finite ✓ (gradient isolation, §4.1)",
+            f"[冒烟] {name}：loss={loss.item():.4f} 有限 ✓ | "
+            f"主干梯度：无 ✓ | 其它模块梯度：无 ✓ | "
+            f"{name} 梯度：存在且有限 ✓（梯度级隔离，§4.1）",
+        )
     )
     return 0
 
@@ -323,22 +374,35 @@ def launch(args, name: str) -> int:
         args.variant
     ]()
     cfg = build_cfg(args, info["stage"])
-    print(f"[wizard] launching pipeline '{name}' ({info['paper']}) — {info['desc']}")
+    print(
+        T(
+            f"[wizard] launching pipeline '{name}' ({info['paper']}) — {info['desc']}",
+            f"[向导] 正在启动管线 '{name}'（{info['paper']}）—— {info['zh']}",
+        )
+    )
     if info["stage"] == "joint":
         train(cfg, resume_from=args.resume, model_cfg=mc)
     else:
         if not args.modules_from:
             raise SystemExit(
-                f"pipeline '{name}' needs --modules-from <joint checkpoint> "
-                "(the frozen trunk source, paper §4.3 Pipeline 1 output)"
+                T(
+                    f"pipeline '{name}' needs --modules-from <joint checkpoint> "
+                    "(the frozen trunk source, paper §4.3 Pipeline 1 output)",
+                    f"管线 '{name}' 需要 --modules-from <joint 检查点>"
+                    "（冻结主干来源，论文 §4.3 Pipeline 1 的产物）",
+                )
             )
         # Fail fast on the single coupling point: the frozen trunk checkpoint
         # must exist before any module training starts. Full validation
         # (joint-stage check + model-contract load) happens at trunk load.
         if not Path(args.modules_from).is_file():
             raise SystemExit(
-                f"pipeline '{name}' needs an existing frozen-trunk checkpoint, but "
-                f"--modules-from points to a missing file: {args.modules_from}"
+                T(
+                    f"pipeline '{name}' needs an existing frozen-trunk checkpoint, but "
+                    f"--modules-from points to a missing file: {args.modules_from}",
+                    f"管线 '{name}' 需要一个已存在的冻结主干检查点，但 "
+                    f"--modules-from 指向的文件不存在：{args.modules_from}",
+                )
             )
         train_decoupled(cfg, resume_from=args.resume, model_cfg=mc, only={name})
     return 0
@@ -353,52 +417,91 @@ def _prompt_path(question: str, must_exist: bool) -> str:
     while True:
         raw = input(f"{question}: ").strip()
         if not raw:
-            print("  (empty — please provide a path)")
+            print(T("  (empty — please provide a path)", "  （为空——请提供一个路径）"))
             continue
         p = Path(raw).expanduser()
         if must_exist and not p.is_file():
-            print(f"  file not found: {p}")
+            print(T(f"  file not found: {p}", f"  找不到文件：{p}"))
             continue
         return str(p)
 
 
 def guided(args) -> int:
-    print("=== STARGO guided training (paper §4.3) ===")
+    # Ask for the output language at the very start (unless it was already
+    # fixed via --lang / STARGO_LANG) — the user's requested entry point.
+    if args.lang is None and sys.stdin.isatty():
+        ans = input(
+            T("语言 Language [en/zh] (default en): ", "语言 Language [en/zh]（默认 en）：")
+        ).strip().lower()
+        set_lang(ans if ans in ("en", "zh") else "en")
+    print(
+        T(
+            "=== STARGO guided training (paper §4.3) ===",
+            "=== STARGO 引导式训练（论文 §4.3） ===",
+        )
+    )
     if not sys.stdin.isatty():
         print_table()
         print(
-            "\ninteractive prompts need a TTY — use the flags instead:\n"
-            "  --list | --module NAME --smoke | --module NAME --modules-from PATH ..."
+            T(
+                "\ninteractive prompts need a TTY — use the flags instead:\n"
+                "  --list | --module NAME --smoke | --module NAME --modules-from PATH ...",
+                "\n交互提示需要 TTY——请改用参数：\n"
+                "  --list | --module 名称 --smoke | --module 名称 --modules-from 路径 ...",
+            )
         )
         return 1
     while True:
         print_table()
-        choice = input("\nSelect a pipeline to train (or 'q' to quit): ").strip()
+        choice = input(
+            T(
+                "\nSelect a pipeline to train (or 'q' to quit): ",
+                "\n选择要训练的管线（输入 'q' 退出）：",
+            )
+        ).strip()
         if choice in ("q", "quit", ""):
             return 0
         info = PIPELINES.get(choice)
         if info is None:
-            print(f"  unknown pipeline '{choice}' — see the table above\n")
+            print(
+                T(
+                    f"  unknown pipeline '{choice}' — see the table above\n",
+                    f"  未知管线 '{choice}' —— 见上表\n",
+                )
+            )
             continue
         if info["status"] != "TRAINABLE":
             print(
-                f"  [{choice}] is a retained EMPTY interface ({info['note']}); "
-                "not trainable in this prototype.\n"
+                T(
+                    f"  [{choice}] is a retained EMPTY interface ({info['note']}); "
+                    "not trainable in this prototype.\n",
+                    f"  [{choice}] 是保留的空接口（{info['note_zh']}）；"
+                    "本原型中不可训练。\n",
+                )
             )
             continue
 
         # Guided path filling.
         if info["stage"] == "modules":
             args.modules_from = _prompt_path(
-                "Frozen-trunk checkpoint (--modules-from, joint best.pt)", must_exist=True
+                T(
+                    "Frozen-trunk checkpoint (--modules-from, joint best.pt)",
+                    "冻结主干检查点（--modules-from，joint best.pt）",
+                ),
+                must_exist=True,
             )
-        args.data_dir = _prompt_path("Data directory", must_exist=False) or args.data_dir
-        epochs = input(f"Epochs [{args.epochs}]: ").strip()
+        args.data_dir = _prompt_path(T("Data directory", "数据目录"), must_exist=False) or args.data_dir
+        epochs = input(T(f"Epochs [{args.epochs}]: ", f"训练轮数 [{args.epochs}]：")).strip()
         if epochs:
             args.epochs = int(epochs)
-        confirm = input(f"\nLaunch '{choice}' with these settings? [y/N] ").strip().lower()
+        confirm = input(
+            T(
+                f"\nLaunch '{choice}' with these settings? [y/N] ",
+                f"\n用以上设置启动 '{choice}' 吗？[y/N] ",
+            )
+        ).strip().lower()
         if confirm != "y":
-            print("  cancelled.\n")
+            print(T("  cancelled.\n", "  已取消。\n"))
             continue
         return launch(args, choice)
 
@@ -438,6 +541,13 @@ def parse_args() -> argparse.Namespace:
                    default=str(REPO_ROOT / "checkpoints" / "wizard"))
     p.add_argument("--variant", choices=["smoke", "mini", "full"], default="mini")
     p.add_argument("--resume", type=str, default=None)
+    p.add_argument(
+        "--lang",
+        choices=["en", "zh"],
+        default=None,
+        help="terminal output language: 'en' (default, English-first public repo) or "
+        "'zh' (中文); also settable via STARGO_LANG. Guided mode asks at startup when unset",
+    )
     p.add_argument("--gphi-snapshot", type=str, default=None)
     p.add_argument("--lambda-frozen", type=float, default=0.5)
     p.add_argument("--lambda-anchor", type=float, default=2.5)
@@ -447,6 +557,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.lang:  # explicit flag overrides the STARGO_LANG env default
+        set_lang(args.lang)
     if args.list:
         print_table()
         return 0

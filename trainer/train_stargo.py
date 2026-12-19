@@ -44,6 +44,7 @@ from pathlib import Path
 import torch
 
 from stargo.config import TrainConfig
+from stargo.i18n import T, set_lang
 from stargo.models import ModelConfig
 from stargo.trainer import train
 
@@ -96,6 +97,14 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--log-interval", type=int, default=100)
     p.add_argument("--resume", type=str, default=None, help="checkpoint path to resume from")
+    p.add_argument(
+        "--lang",
+        choices=["en", "zh"],
+        default=None,
+        help="terminal output language: 'en' (default, English-first public repo) or "
+        "'zh' (中文). Also settable via the STARGO_LANG environment variable; "
+        "numeric progress lines stay language-neutral either way",
+    )
     # ---- decoupled stage (paper §4.3) ----
     p.add_argument(
         "--stage",
@@ -162,6 +171,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.lang:  # explicit flag overrides the STARGO_LANG env default
+        set_lang(args.lang)
 
     if args.smoke or args.tiny:
         model_cfg = ModelConfig.smoke()
@@ -173,7 +184,10 @@ def main() -> int:
     if args.smoke:
         cfg = TrainConfig.smoke()
         cfg.data_dir = args.data_dir
-        print("[smoke] using tiny model + CPU smoke config")
+        print(
+            T("[smoke] using tiny model + CPU smoke config",
+              "[冒烟] 使用微型模型 + CPU 冒烟配置")
+        )
     else:
         cfg = TrainConfig(
             data_dir=args.data_dir,
@@ -207,17 +221,25 @@ def main() -> int:
             lambda_anchor=args.lambda_anchor,
         )
 
-    print(f"config: {cfg}")
+    print(T(f"config: {cfg}", f"配置：{cfg}"))
     try:
         val_losses = train(cfg, resume_from=args.resume, model_cfg=model_cfg)
-        print(f"\nfinal validation losses: {val_losses}")
+        print(
+            T(
+                f"\nfinal validation losses: {val_losses}",
+                f"\n最终验证损失：{val_losses}",
+            )
+        )
         return 0
     except KeyboardInterrupt:
         # train() already persisted interrupt.pt when a completed epoch existed.
-        print("\ntraining interrupted (Ctrl+C)", file=sys.stderr)
+        print(
+            T("\ntraining interrupted (Ctrl+C)", "\n训练已中断（Ctrl+C）"),
+            file=sys.stderr,
+        )
         return 130
     except Exception as e:
-        print(f"training failed: {e}", file=sys.stderr)
+        print(T(f"training failed: {e}", f"训练失败：{e}"), file=sys.stderr)
         import traceback
 
         traceback.print_exc()

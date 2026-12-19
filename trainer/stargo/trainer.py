@@ -33,6 +33,7 @@ from torch.utils.data import DataLoader
 
 from .config import TrainConfig
 from .data import build_datasets
+from .i18n import T
 from .losses import hybrid_value_loss, policy_kl_loss, total_loss
 from .models import (
     STARGO,
@@ -156,12 +157,22 @@ def train_epoch(
         n_batches = 0
     if resume_batches > 0:
         print(
-            f"epoch {epoch}: start (lr={lr:.2e}, batch={cfg.batch_size}, "
-            f"replay-skipping {resume_batches} consumed batches — re-reading data, no training compute)",
+            T(
+                f"epoch {epoch}: start (lr={lr:.2e}, batch={cfg.batch_size}, "
+                f"replay-skipping {resume_batches} consumed batches — re-reading data, no training compute)",
+                f"第 {epoch} 轮：开始 (lr={lr:.2e}, batch={cfg.batch_size}, "
+                f"回放跳过已训练的 {resume_batches} 个 batch——只重读数据，不做训练计算)",
+            ),
             flush=True,
         )
     else:
-        print(f"epoch {epoch}: start (lr={lr:.2e}, batch={cfg.batch_size})", flush=True)
+        print(
+            T(
+                f"epoch {epoch}: start (lr={lr:.2e}, batch={cfg.batch_size})",
+                f"第 {epoch} 轮：开始 (lr={lr:.2e}, batch={cfg.batch_size})",
+            ),
+            flush=True,
+        )
     for batch_idx, sample in enumerate(loader):
         if resume_batches and batch_idx < resume_batches:
             continue  # already trained before the interrupt; skip without logging
@@ -223,8 +234,12 @@ def train_epoch(
                 ema=ema,
             )
             print(
-                f"  [ckpt] saved {path} (epoch {epoch}, batch {done_abs}, "
-                f"{_human_count(samples_done)} samples)",
+                T(
+                    f"  [ckpt] saved {path} (epoch {epoch}, batch {done_abs}, "
+                    f"{_human_count(samples_done)} samples)",
+                    f"  [检查点] 已保存 {path}（第 {epoch} 轮，batch {done_abs}，"
+                    f"{_human_count(samples_done)} 样本）",
+                ),
                 flush=True,
             )
         if cfg.log_interval > 0 and (batch_idx + 1) % cfg.log_interval == 0:
@@ -341,8 +356,12 @@ def calibrate_batch_size(
     free, _total = torch.cuda.mem_get_info()
     target = min(int(cfg.vram_target_gb * 2**30), int(free * 0.92))
     print(
-        f"[auto-batch] free VRAM {free / 2**30:.1f}GB, target {target / 2**30:.1f}GB "
-        f"(cfg {cfg.vram_target_gb:.0f}GB)",
+        T(
+            f"[auto-batch] free VRAM {free / 2**30:.1f}GB, target {target / 2**30:.1f}GB "
+            f"(cfg {cfg.vram_target_gb:.0f}GB)",
+            f"[自动批大小] 空闲显存 {free / 2**30:.1f}GB，目标 {target / 2**30:.1f}GB "
+            f"(配置 {cfg.vram_target_gb:.0f}GB)",
+        ),
         flush=True,
     )
 
@@ -379,9 +398,17 @@ def calibrate_batch_size(
         except RuntimeError as e:
             if "out of memory" not in str(e).lower():
                 raise
-            print(f"[auto-batch] OOM at batch {b}, stopping search", flush=True)
+            print(
+                T(f"[auto-batch] OOM at batch {b}, stopping search",
+                  f"[自动批大小] batch {b} 显存不足（OOM），停止探测"),
+                flush=True,
+            )
             break
-        print(f"[auto-batch] batch {b}: peak {peak / 2**30:.1f}GB", flush=True)
+        print(
+            T(f"[auto-batch] batch {b}: peak {peak / 2**30:.1f}GB",
+              f"[自动批大小] batch {b}：峰值显存 {peak / 2**30:.1f}GB"),
+            flush=True,
+        )
         if peak > target:
             break
         best = b
@@ -398,15 +425,22 @@ def calibrate_batch_size(
         # gives ~70 steps/epoch on the 32-archive slice, which plateaus the
         # loss. --max-batch caps it when step count matters more than VRAM.
         print(
-            f"[auto-batch] capping {final} -> {cfg.max_batch} (--max-batch); "
-            "more optimizer steps per epoch, less VRAM used",
+            T(
+                f"[auto-batch] capping {final} -> {cfg.max_batch} (--max-batch); "
+                "more optimizer steps per epoch, less VRAM used",
+                f"[自动批大小] 上限 {final} -> {cfg.max_batch}（--max-batch）；"
+                "每轮优化器步数更多，占用显存更少",
+            ),
             flush=True,
         )
         final = cfg.max_batch
     torch.cuda.empty_cache()
     print(
-        f"[auto-batch] chosen batch_size={final} (largest fitting probe {best}, "
-        f"safety 0.85)",
+        T(
+            f"[auto-batch] chosen batch_size={final} (largest fitting probe {best}, "
+            f"safety 0.85)",
+            f"[自动批大小] 选定 batch_size={final}（最大可容纳探测值 {best}，安全系数 0.85）",
+        ),
         flush=True,
     )
     return final
@@ -427,7 +461,7 @@ def train(
         return train_decoupled(cfg, resume_from=resume_from, model_cfg=model_cfg)
 
     device = cfg.device if torch.cuda.is_available() or cfg.device == "cpu" else "cpu"
-    print(f"device: {device}")
+    print(T(f"device: {device}", f"设备：{device}"))
 
     if device == "cuda" and torch.cuda.is_available():
         # TF32 tensor-core path (Ampere+, e.g. RTX 5090): large matmul/conv
@@ -436,13 +470,15 @@ def train(
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         torch.set_float32_matmul_precision("high")
-        print("[gpu] TF32 enabled (matmul + cudnn, float32 matmul precision 'high')")
+        print(T("[gpu] TF32 enabled (matmul + cudnn, float32 matmul precision 'high')",
+                "[gpu] 已启用 TF32（matmul + cudnn，float32 矩阵精度 'high'）"))
 
     # Model (built before the DataLoader so VRAM auto-calibration can resize
     # the batch before workers are spawned).
     mc = model_cfg if model_cfg is not None else ModelConfig()
     model = STARGO(mc).to(device)
-    print(f"model params: {sum(p.numel() for p in model.parameters()):,}")
+    print(T(f"model params: {sum(p.numel() for p in model.parameters()):,}",
+            f"模型参数量：{sum(p.numel() for p in model.parameters()):,}"))
 
     if cfg.auto_batch:
         cfg.batch_size = calibrate_batch_size(model, mc, cfg, device)
@@ -491,9 +527,14 @@ def train(
     if cfg.ema_decay > 0:
         ema = ModelEMA(model, cfg.ema_decay)
         print(
-            f"[ema] decay={cfg.ema_decay} enabled "
-            "(validation and best.pt use EMA weights; window ≈ "
-            f"{int(1 / (1 - cfg.ema_decay))} steps)",
+            T(
+                f"[ema] decay={cfg.ema_decay} enabled "
+                "(validation and best.pt use EMA weights; window ≈ "
+                f"{int(1 / (1 - cfg.ema_decay))} steps)",
+                f"[ema] 已启用 decay={cfg.ema_decay}"
+                "（验证与 best.pt 使用 EMA 权重；平均窗口 ≈ "
+                f"{int(1 / (1 - cfg.ema_decay))} 步）",
+            ),
             flush=True,
         )
 
@@ -524,11 +565,20 @@ def train(
         best_val = ckpt.get("best_val", float("inf"))
         if resume_batches:
             print(
-                f"resumed from epoch {start_epoch} @ {resume_batches} batches "
-                f"(best_val={best_val:.4f})"
+                T(
+                    f"resumed from epoch {start_epoch} @ {resume_batches} batches "
+                    f"(best_val={best_val:.4f})",
+                    f"已从第 {start_epoch} 轮 @ {resume_batches} 个 batch 处恢复 "
+                    f"(best_val={best_val:.4f})",
+                )
             )
         else:
-            print(f"resumed from epoch {start_epoch} (best_val={best_val:.4f})")
+            print(
+                T(
+                    f"resumed from epoch {start_epoch} (best_val={best_val:.4f})",
+                    f"已从第 {start_epoch} 轮恢复 (best_val={best_val:.4f})",
+                )
+            )
 
     # Training
     # pos tracks the exact resume point; updated on every trained batch inside
@@ -585,8 +635,12 @@ def train(
                     ema=ema,
                 )
                 print(
-                    f"  [best] epoch {epoch}: val tot={val_losses['total']:.4f} "
-                    "→ saved best.pt (carries EMA weights; export prefers EMA)",
+                    T(
+                        f"  [best] epoch {epoch}: val tot={val_losses['total']:.4f} "
+                        "→ saved best.pt (carries EMA weights; export prefers EMA)",
+                        f"  [最佳] 第 {epoch} 轮：验证 tot={val_losses['total']:.4f} "
+                        "→ 已保存 best.pt（携带 EMA 权重；导出优先用 EMA）",
+                    ),
                     flush=True,
                 )
 
@@ -619,18 +673,31 @@ def train(
                 ema=ema,
             )
             where = (
-                f"epoch {pos['epoch']} @ batch {pos['batches_done']}"
+                T(
+                    f"epoch {pos['epoch']} @ batch {pos['batches_done']}",
+                    f"第 {pos['epoch']} 轮 @ batch {pos['batches_done']}",
+                )
                 if pos["batches_done"] > 0
-                else f"epoch {pos['epoch']} fully trained (interrupt hit during validation)"
+                else T(
+                    f"epoch {pos['epoch']} fully trained (interrupt hit during validation)",
+                    f"第 {pos['epoch']} 轮已训练完（中断发生在验证阶段）",
+                )
             )
             print(
-                f"\n[interrupt] Ctrl+C: saved interrupt checkpoint {path} ({where}, with optimizer state)\n"
-                f"  resume: --resume {path}  (or: bash trainer/train_gpu.sh resume — picks the newest checkpoint automatically)",
+                T(
+                    f"\n[interrupt] Ctrl+C: saved interrupt checkpoint {path} ({where}, with optimizer state)\n"
+                    f"  resume: --resume {path}  (or: bash trainer/train_gpu.sh resume — picks the newest checkpoint automatically)",
+                    f"\n[中断] Ctrl+C：已保存中断检查点 {path}（{where}，含优化器状态）\n"
+                    f"  恢复：--resume {path}  （或：bash trainer/train_gpu.sh resume——自动选最新检查点）",
+                ),
                 flush=True,
             )
         else:
             print(
-                "\n[interrupt] Ctrl+C: no trained batch yet in this epoch — no checkpoint saved",
+                T(
+                    "\n[interrupt] Ctrl+C: no trained batch yet in this epoch — no checkpoint saved",
+                    "\n[中断] Ctrl+C：本轮还没有训练过任何 batch——未保存检查点",
+                ),
                 flush=True,
             )
         raise
@@ -689,47 +756,79 @@ def validate_joint_checkpoint(path: Optional[str], mc: ModelConfig, device: str)
     """
     if not path:
         raise SystemExit(
-            "--stage modules requires --modules-from <joint checkpoint path>: the frozen "
-            "trunk (Pipeline-1 output) is the single coupling point every module pipeline "
-            "trains on"
+            T(
+                "--stage modules requires --modules-from <joint checkpoint path>: the frozen "
+                "trunk (Pipeline-1 output) is the single coupling point every module pipeline "
+                "trains on",
+                "--stage modules 需要 --modules-from <joint 检查点路径>：冻结主干"
+                "（Pipeline-1 的产物）是每个模块管线训练所依赖的唯一耦合点",
+            )
         )
     p = Path(path)
     if not p.is_file():
         raise SystemExit(
-            f"frozen trunk checkpoint not found: {p} — pass an existing joint-stage "
-            "checkpoint (best.pt / interrupt.pt from the --stage joint run)"
+            T(
+                f"frozen trunk checkpoint not found: {p} — pass an existing joint-stage "
+                "checkpoint (best.pt / interrupt.pt from the --stage joint run)",
+                f"找不到冻结主干检查点：{p} —— 请传入一个已存在的 joint 阶段检查点"
+                "（--stage joint 运行产出的 best.pt / interrupt.pt）",
+            )
         )
     try:
         ckpt = torch.load(p, map_location="cpu", weights_only=False)
     except Exception as e:  # unreadable / not a torch checkpoint
-        raise SystemExit(f"frozen trunk checkpoint {p} is not a readable torch checkpoint: {e}")
+        raise SystemExit(
+            T(
+                f"frozen trunk checkpoint {p} is not a readable torch checkpoint: {e}",
+                f"冻结主干检查点 {p} 不是可读的 torch 检查点：{e}",
+            )
+        )
     if not isinstance(ckpt, dict):
-        raise SystemExit(f"frozen trunk checkpoint {p}: expected a dict, got {type(ckpt).__name__}")
+        raise SystemExit(
+            T(
+                f"frozen trunk checkpoint {p}: expected a dict, got {type(ckpt).__name__}",
+                f"冻结主干检查点 {p}：应为 dict，实际为 {type(ckpt).__name__}",
+            )
+        )
     if ckpt.get("stage") == "modules":
         raise SystemExit(
-            f"{p}: this is a modules-stage checkpoint (a decoupled-stage OUTPUT). "
-            "--modules-from needs the joint-stage (Pipeline-1) checkpoint that "
-            "provides the frozen trunk"
+            T(
+                f"{p}: this is a modules-stage checkpoint (a decoupled-stage OUTPUT). "
+                "--modules-from needs the joint-stage (Pipeline-1) checkpoint that "
+                "provides the frozen trunk",
+                f"{p}：这是 modules 阶段检查点（解耦阶段的产物）。"
+                "--modules-from 需要的是提供冻结主干的 joint 阶段（Pipeline-1）检查点",
+            )
         )
     weights = ckpt.get("ema_state_dict") or ckpt.get("model_state_dict")
     if weights is None:
         raise SystemExit(
-            f"{p}: no model_state_dict/ema_state_dict found — not a joint checkpoint"
+            T(
+                f"{p}: no model_state_dict/ema_state_dict found — not a joint checkpoint",
+                f"{p}：未找到 model_state_dict/ema_state_dict——不是 joint 检查点",
+            )
         )
     trunk = STARGO(mc).to(device)
     try:
         trunk.load_state_dict(weights)  # strict: key set + shapes must match the contract
     except RuntimeError as e:
         raise SystemExit(
-            f"{p}: weights do not match the model contract (variant mismatch?): {e}"
+            T(
+                f"{p}: weights do not match the model contract (variant mismatch?): {e}",
+                f"{p}：权重与模型契约不匹配（variant 不一致？）：{e}",
+            )
         )
     trunk.eval()
     for prm in trunk.parameters():
         prm.requires_grad_(False)
     src = "EMA" if ckpt.get("ema_state_dict") is not None else "raw"
     print(
-        f"[trunk] validated + frozen backbone+Titans from {p} "
-        f"({src} weights, epoch {ckpt.get('epoch')}, batches_done {ckpt.get('batches_done', 0)})"
+        T(
+            f"[trunk] validated + frozen backbone+Titans from {p} "
+            f"({src} weights, epoch {ckpt.get('epoch')}, batches_done {ckpt.get('batches_done', 0)})",
+            f"[主干] 已从 {p} 校验并冻结 backbone+Titans"
+            f"（{src} 权重，epoch {ckpt.get('epoch')}，batches_done {ckpt.get('batches_done', 0)}）",
+        )
     )
     return trunk, ckpt
 
@@ -753,7 +852,7 @@ def _build_modules(mc: ModelConfig, device: str) -> dict[str, nn.Module]:
     }
     for name, m in mods.items():
         n = sum(p.numel() for p in m.parameters())
-        print(f"[modules] {name}: {n:,} params")
+        print(T(f"[modules] {name}: {n:,} params", f"[模块] {name}：{n:,} 参数"))
     return {k: v.to(device) for k, v in mods.items()}
 
 
@@ -806,22 +905,33 @@ def train_decoupled(
     active = set(only) if only else set(PIPELINE_ORDER)
     unknown = active - set(PIPELINE_ORDER)
     if unknown:
-        raise SystemExit(f"unknown pipeline(s) {sorted(unknown)}; choose from {list(PIPELINE_ORDER)}")
+        raise SystemExit(
+            T(
+                f"unknown pipeline(s) {sorted(unknown)}; choose from {list(PIPELINE_ORDER)}",
+                f"未知管线 {sorted(unknown)}；请从 {list(PIPELINE_ORDER)} 中选择",
+            )
+        )
     if not active:
-        raise SystemExit("no pipeline selected")
+        raise SystemExit(T("no pipeline selected", "未选择任何管线"))
     print(
-        "[pipelines] active EI pipelines: "
-        + ", ".join(k for k in PIPELINE_ORDER if k in active)
-        + ("" if only is None else " (restricted selection)")
+        T(
+            "[pipelines] active EI pipelines: "
+            + ", ".join(k for k in PIPELINE_ORDER if k in active)
+            + ("" if only is None else " (restricted selection)"),
+            "[管线] 启用的 EI 管线："
+            + ", ".join(k for k in PIPELINE_ORDER if k in active)
+            + ("" if only is None else "（受限选择）"),
+        )
     )
 
     device = cfg.device if torch.cuda.is_available() or cfg.device == "cpu" else "cpu"
-    print(f"device: {device}")
+    print(T(f"device: {device}", f"设备：{device}"))
     if device == "cuda" and torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         torch.set_float32_matmul_precision("high")
-        print("[gpu] TF32 enabled (matmul + cudnn, float32 matmul precision 'high')")
+        print(T("[gpu] TF32 enabled (matmul + cudnn, float32 matmul precision 'high')",
+                "[gpu] 已启用 TF32（matmul + cudnn，float32 矩阵精度 'high'）"))
 
     mc = model_cfg if model_cfg is not None else ModelConfig()
     trunk, trunk_ckpt = _load_frozen_trunk(cfg, mc, device)
@@ -833,16 +943,31 @@ def train_decoupled(
     if cfg.gphi_snapshot:
         snap_path = Path(cfg.gphi_snapshot)
         if not snap_path.is_file():
-            raise SystemExit(f"--gphi-snapshot checkpoint not found: {snap_path}")
+            raise SystemExit(
+                T(
+                    f"--gphi-snapshot checkpoint not found: {snap_path}",
+                    f"找不到 --gphi-snapshot 检查点：{snap_path}",
+                )
+            )
         snap = torch.load(snap_path, map_location="cpu", weights_only=False)
         frozen_g = LookaheadValue(mc).to(device)
         frozen_g.load_state_dict(snap.get("g_phi", snap))
         frozen_g.eval()
         for p in frozen_g.parameters():
             p.requires_grad_(False)
-        print(f"[g_phi] frozen snapshot loaded from {snap_path} (λ_frozen={cfg.lambda_frozen})")
+        print(
+            T(
+                f"[g_phi] frozen snapshot loaded from {snap_path} (λ_frozen={cfg.lambda_frozen})",
+                f"[g_phi] 已从 {snap_path} 加载冻结快照（λ_frozen={cfg.lambda_frozen}）",
+            )
+        )
     else:
-        print("[g_phi] no --gphi-snapshot: L_frozen term disabled until a converged g_φ exists")
+        print(
+            T(
+                "[g_phi] no --gphi-snapshot: L_frozen term disabled until a converged g_φ exists",
+                "[g_phi] 未提供 --gphi-snapshot：在出现收敛的 g_φ 之前，L_frozen 项保持禁用",
+            )
+        )
 
     # Four independent optimizers (Pipeline isolation).
     optimizers = {
@@ -876,7 +1001,12 @@ def train_decoupled(
     if resume_from:
         ck = torch.load(resume_from, map_location="cpu", weights_only=False)
         if ck.get("stage") != "modules":
-            raise SystemExit(f"{resume_from}: not a modules-stage checkpoint (stage={ck.get('stage')!r})")
+            raise SystemExit(
+                T(
+                    f"{resume_from}: not a modules-stage checkpoint (stage={ck.get('stage')!r})",
+                    f"{resume_from}：不是 modules 阶段检查点（stage={ck.get('stage')!r}）",
+                )
+            )
         for name in mods:
             mods[name].load_state_dict(ck[name])
         for name, opt in optimizers.items():
@@ -887,7 +1017,12 @@ def train_decoupled(
             start_epoch, resume_batches = ck["epoch"], ck["batches_done"]
         else:
             start_epoch = ck.get("epoch", 0) + 1
-        print(f"[resume] modules from {resume_from}: epoch {start_epoch}, skip {resume_batches} batches, best_val {best_val:.4f}")
+        print(
+            T(
+                f"[resume] modules from {resume_from}: epoch {start_epoch}, skip {resume_batches} batches, best_val {best_val:.4f}",
+                f"[恢复] 模块训练自 {resume_from}：epoch {start_epoch}，跳过 {resume_batches} 个 batch，best_val {best_val:.4f}",
+            )
+        )
 
     pos = {"epoch": start_epoch - 1, "batches_done": 0, "best_val": best_val}
     tree_dim = mc.tree_state_dim
@@ -962,10 +1097,16 @@ def train_decoupled(
                 for group in opt.param_groups:
                     group["lr"] = lr
             print(
-                f"epoch {epoch}: start (lr={lr:.2e}, batch={cfg.batch_size}, "
-                f"replay-skipping {resume_batches} consumed batches — re-reading data, no training compute)"
-                if resume_batches
-                else f"epoch {epoch}: start (lr={lr:.2e}, batch={cfg.batch_size})",
+                T(
+                    f"epoch {epoch}: start (lr={lr:.2e}, batch={cfg.batch_size}, "
+                    f"replay-skipping {resume_batches} consumed batches — re-reading data, no training compute)"
+                    if resume_batches
+                    else f"epoch {epoch}: start (lr={lr:.2e}, batch={cfg.batch_size})",
+                    f"第 {epoch} 轮：开始 (lr={lr:.2e}, batch={cfg.batch_size}, "
+                    f"回放跳过已训练的 {resume_batches} 个 batch——只重读数据，不做训练计算)"
+                    if resume_batches
+                    else f"第 {epoch} 轮：开始 (lr={lr:.2e}, batch={cfg.batch_size})",
+                ),
                 flush=True,
             )
             win: dict[str, float] = {}
@@ -1023,7 +1164,13 @@ def train_decoupled(
                         cfg, mods, optimizers, epoch, done_abs, pos["best_val"], trunk_meta,
                         Path(cfg.checkpoint_dir) / "modules.pt",
                     )
-                    print(f"  [ckpt] saved modules.pt (epoch {epoch}, batch {done_abs}, {_human_count(seen)} samples)", flush=True)
+                    print(
+                        T(
+                            f"  [ckpt] saved modules.pt (epoch {epoch}, batch {done_abs}, {_human_count(seen)} samples)",
+                            f"  [检查点] 已保存 modules.pt（epoch {epoch}，batch {done_abs}，{_human_count(seen)} 样本）",
+                        ),
+                        flush=True,
+                    )
                 resume_batches = 0  # only the first epoch replays
 
             # --- validation (no_grad, all four pipelines) ---
@@ -1054,15 +1201,33 @@ def train_decoupled(
                 best_val = vloss["total"]
                 _save_modules_checkpoint(cfg, mods, optimizers, epoch, 0, best_val, trunk_meta,
                                          Path(cfg.checkpoint_dir) / "best_modules.pt")
-                print(f"  [best] epoch {epoch}: val tot={best_val:.4f} → saved best_modules.pt", flush=True)
+                print(
+                    T(
+                        f"  [best] epoch {epoch}: val tot={best_val:.4f} → saved best_modules.pt",
+                        f"  [最佳] epoch {epoch}：验证 tot={best_val:.4f} → 已保存 best_modules.pt",
+                    ),
+                    flush=True,
+                )
     except KeyboardInterrupt:
         path = Path(cfg.checkpoint_dir) / "modules_interrupt.pt"
         if pos["epoch"] >= 0:
             _save_modules_checkpoint(cfg, mods, optimizers, pos["epoch"], pos["batches_done"],
                                      pos["best_val"], trunk_meta, path)
-            print(f"\n[interrupt] Ctrl+C: saved {path} (epoch {pos['epoch']} @ batch {pos['batches_done']}, all 4 optimizer states)", flush=True)
+            print(
+                T(
+                    f"\n[interrupt] Ctrl+C: saved {path} (epoch {pos['epoch']} @ batch {pos['batches_done']}, all 4 optimizer states)",
+                    f"\n[中断] Ctrl+C：已保存 {path}（epoch {pos['epoch']} @ batch {pos['batches_done']}，含全部 4 份优化器状态）",
+                ),
+                flush=True,
+            )
         else:
-            print("\n[interrupt] Ctrl+C: no trained batch yet — no checkpoint saved", flush=True)
+            print(
+                T(
+                    "\n[interrupt] Ctrl+C: no trained batch yet — no checkpoint saved",
+                    "\n[中断] Ctrl+C：尚未训练任何 batch——未保存检查点",
+                ),
+                flush=True,
+            )
         raise
 
     return val_losses
