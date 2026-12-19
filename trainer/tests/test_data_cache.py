@@ -150,25 +150,33 @@ def main():
         check("closed iteration releases in-flight blobs", not leftovers, f"{leftovers}")
 
         # 3b. Replay-skip fast path (2026-12-19: resume skip was a full data
-        #     replay, hours on the real archives). _stream_budget covers ALL
-        #     samples to skip — extraction-level skips (cache path) reduce I/O
-        #     by not copying payloads, but the members are still "in" the
-        #     stream (member_iter yields empty bytes for size-0 entries), and
-        #     _stream_budget decrements on them. No-cache path: all samples
-        #     hit the decode loop and _stream_budget decrements. No
-        #     double-counting in either path.
-        # Budget 10: _stream_budget=10 → 10 samples skipped, 14 yielded.
+        #     replay, hours on the real archives). KataGo reference
+        #     (python/train.py): the checkpoint persists exact progress
+        #     counters and a resumed run never re-consumes trained data —
+        #     KataGo skips at FILE granularity; STARGO's skip is EXACT at
+        #     sample level (member-level N read from the npz metadata,
+        #     sample-level discard at the boundary member), applied ONCE
+        #     (first epoch after resume). No estimates, no over-skipping
+        #     untrained data (user: "尽量不要跳过……最好不要省").
+        # Budget 10 of the 24 fake samples: exactly 10 discarded, 14 remain.
+        # (Fake members carry N=4: two whole members skipped, the boundary
+        # member discards 2 samples and yields 2.)
         ds_skip = StargoDataset(archives, resume_skip_samples=10)
         got_skip = collect(ds_skip)
         check("no-cache skip discards exactly 10", ref[0] - got_skip[0] == 10,
               f"ref={ref[0]} got={got_skip[0]}")
-        # Budget 76: _stream_budget=76, only 24 samples in stream → all 24
-        # skipped, 0 yielded (budget exceeds stream; surplus is harmless).
+        # Skip applies ONCE: a second full pass over the SAME instance trains
+        # every sample (the multi-epoch re-skip bug would discard a prefix
+        # again on every epoch — silent data loss).
+        got_skip2 = collect(ds_skip)
+        check("skip applies once (second pass full)", got_skip2[0] == ref[0],
+              f"got {got_skip2[0]}")
+        # Budget 76: exceeds the 24-sample stream → all skipped, 0 yielded.
         got_all = collect(StargoDataset(archives, resume_skip_samples=76))
         check("budget 76 discards everything (exceeds 24-sample stream)",
               got_all[0] == 0, f"got {got_all[0]}")
-        # Cache path, budget 10: same semantics — _stream_budget=10, 10
-        # samples skipped (some via empty bytes, some via decode), 14 yielded.
+        # Cache path, budget 10: identical exact semantics through the blob
+        # cache (member-level skip + boundary decode-and-discard).
         ds_skipc = StargoDataset(archives, cache_dir=str(td / "cache_skip"), resume_skip_samples=10)
         got_skipc = collect(ds_skipc)
         check("cache skip discards exactly 10", ref[0] - got_skipc[0] == 10,
@@ -180,8 +188,7 @@ def main():
         got_skip76 = collect(ds_skip76)
         check("cache skip 76 discards everything", got_skip76[0] == 0,
               f"got {got_skip76[0]}")
-        # Cache path, budget 38: 24 samples in stream, 38 skipped → all 24
-        # discarded (budget exceeds stream).
+        # Cache path, budget 38: also exceeds the 24-sample stream.
         ds_skip38 = StargoDataset(
             archives, cache_dir=str(td / "cache_skip38"),
             resume_skip_samples=38,
@@ -189,20 +196,40 @@ def main():
         got_skip38 = collect(ds_skip38)
         check("cache skip 38 discards everything (exceeds 24-sample stream)",
               got_skip38[0] == 0, f"got {got_skip38[0]}")
-        # Keep-mode + skip budget: use_skip=False (cache_keep=True), so no
-        # skip is applied at all — all 24 samples yielded.
+        # Keep-mode + skip budget: the skip is exact here too — extraction
+        # markers are gone, the dataset budget is the ONLY skip authority.
         ds_skipkeep = StargoDataset(
             archives, cache_dir=str(td / "cache_skipkeep"), cache_keep=True,
             resume_skip_samples=10,
         )
         got_skipkeep = collect(ds_skipkeep)
-        check("keep-mode skip is no-op (use_skip=False)", got_skipkeep[0] == 24,
-              f"got {got_skipkeep[0]}")
-        # The fast path's index markers: verify NpzBlobCache directly.
-        # Extraction-level skipping was removed (the skip is pure decode-
-        # and-discard in the dataset's _stream_budget), so all members are
-        # extracted with payload. This test verifies the cache works
-        # correctly without extraction-level skipping.
+        check("keep-mode skip still exact", ref[0] - got_skipkeep[0] == 10,
+              f"ref={ref[0]} got={got_skipkeep[0]}")
+        # Batch-exact per-worker split: with resume_saved_batch_size the
+        # budget follows the DataLoader's round-robin batch consumption —
+        # worker w skips (batches//n + (w < batches%n)) batches exactly, so
+        # no worker over-skips into untrained data.
+        import types as _types
+
+        import torch as _torch
+
+        ds_split = StargoDataset(archives, resume_skip_samples=40, resume_saved_batch_size=4)
+        _orig_gwi = _torch.utils.data.get_worker_info
+        try:
+            _torch.utils.data.get_worker_info = lambda: _types.SimpleNamespace(id=0, num_workers=3)
+            s0 = ds_split._worker_skip_share()
+            _torch.utils.data.get_worker_info = lambda: _types.SimpleNamespace(id=1, num_workers=3)
+            s1 = ds_split._worker_skip_share()
+            _torch.utils.data.get_worker_info = lambda: _types.SimpleNamespace(id=2, num_workers=3)
+            s2 = ds_split._worker_skip_share()
+        finally:
+            _torch.utils.data.get_worker_info = _orig_gwi
+        # batches = 40//4 = 10, n=3 → w0: 4 batches (16 samples),
+        # w1: 3 (12), w2: 3 (12); sum = 40 (the exact global budget).
+        check("batch-exact worker split (16/12/12, sum=40)",
+              (s0, s1, s2) == (16, 12, 12), f"got {s0}/{s1}/{s2}")
+        # The blob cache serves full payloads (extraction-level skipping is
+        # gone — the dataset budget is the only skip authority).
         import json as _json
 
         direct = _tgz.NpzBlobCache(str(td / "cache_direct"), window=1, keep=True)

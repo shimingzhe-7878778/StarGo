@@ -603,11 +603,16 @@ def train(
         cfg.batch_size = calibrate_batch_size(model, mc, cfg, device)
 
     # Replay-skip budget (samples) for a mid-epoch resume — the dataset marks
-    # the already-trained prefix so the skip phase is an index scan, not a
-    # full data replay (fast path; user report 2026-12-19 "第一加载太慢").
+    # the already-trained prefix so the skip phase is cheap, not a full data
+    # replay (fast path; user report 2026-12-19 "第一加载太慢"). KataGo
+    # reference (python/train.py): the checkpoint persists exact progress
+    # counters and a resumed run never re-consumes trained data; STARGO's
+    # skip is sample-exact (the dataset counts real samples, batch-aware per
+    # worker) — no estimates, no over-skipping untrained data.
     # Metadata-only probe (weights are loaded again by the resume block below;
     # this read touches only the small dict fields).
     resume_skip_samples = 0
+    resume_saved_bs = 0
     if resume_from and Path(resume_from).is_file():
         try:
             _ck_meta = torch.load(resume_from, map_location="cpu", weights_only=True)
@@ -615,6 +620,7 @@ def train(
                 _saved_bs = (_ck_meta.get("config") or {}).get("batch_size")
                 if _saved_bs:
                     resume_skip_samples = _saved_bs * _ck_meta["batches_done"]
+                    resume_saved_bs = int(_saved_bs)
             del _ck_meta
         except Exception:
             resume_skip_samples = 0  # unreadable → the resume block reports it
@@ -630,6 +636,7 @@ def train(
         prefetch_window=cfg.prefetch_window,
         cache_keep=cfg.cache_keep,
         resume_skip_samples=resume_skip_samples,
+        resume_saved_batch_size=resume_saved_bs,
     )
     # persistent_workers keeps the worker processes (and their tar/gzip
     # streams) alive across epochs — without it every epoch re-pays the full
@@ -697,34 +704,48 @@ def train(
         batches_done = ckpt.get("batches_done", 0)
         if batches_done > 0:
             # In-epoch interrupt point: continue the *same* epoch, skipping
-            # the batches already trained (data is replay-read, not recomputed).
+            # the batches already trained.
             start_epoch = ckpt["epoch"]
-            resume_batches = batches_done
-            # Batch-size guard: auto-batch may pick a different size on a later
-            # run (different free VRAM). The skip counter is in *current* batch
-            # units, so convert through the sample count recorded in the
-            # checkpoint's config to keep the replay position aligned.
-            saved_bs = (ckpt.get("config") or {}).get("batch_size")
-            if saved_bs and saved_bs != cfg.batch_size:
-                aligned = int(saved_bs * resume_batches / cfg.batch_size)
+            if resume_skip_samples > 0:
+                # Fast path (KataGo-style exact progress counters): the
+                # dataset skips the trained prefix sample-exactly (batch-aware
+                # per-worker split, member-level skip without decoding), so
+                # train_epoch needs no DataLoader-level replay loop.
+                resume_batches = 0
                 print(
                     T(
-                        f"[resume] batch size changed ({saved_bs} -> {cfg.batch_size}); "
-                        f"skip converted by samples: {resume_batches} -> {aligned} batches "
-                        f"(≈{saved_bs * resume_batches:,} samples already trained)",
-                        f"[恢复] batch 大小变化（{saved_bs} -> {cfg.batch_size}）；"
-                        f"按样本数换算跳过位置：{resume_batches} -> {aligned} 个 batch"
-                        f"（已训练约 {saved_bs * resume_batches:,} 个样本）",
+                        f"[resume] dataset-level exact skip: {resume_skip_samples:,} samples "
+                        f"(≈{batches_done} batches @ saved bs) already trained — skipped at the "
+                        f"data layer, no replay loop",
+                        f"[恢复] 数据集级精确跳过：已训练 {resume_skip_samples:,} 个样本"
+                        f"（≈{batches_done} 个 batch，按检查点 batch 大小）——在数据层跳过，"
+                        f"无需回放循环",
                     ),
                     flush=True,
                 )
-                resume_batches = aligned
-            # Fast path: the dataset's _stream_budget already skips the
-            # already-trained prefix (decode-and-discard, no DataLoader
-            # overhead). Set resume_batches=0 so train_epoch doesn't
-            # re-iterate the skipped batches through the DataLoader.
-            if resume_skip_samples > 0:
-                resume_batches = 0
+            else:
+                resume_batches = batches_done
+                # Batch-size guard: auto-batch may pick a different size on a
+                # later run (different free VRAM). The skip counter is in
+                # *current* batch units, so convert through the sample count
+                # recorded in the checkpoint's config to keep the replay
+                # position aligned. (Fallback path — only when the checkpoint
+                # carries no usable batch size.)
+                saved_bs = (ckpt.get("config") or {}).get("batch_size")
+                if saved_bs and saved_bs != cfg.batch_size:
+                    aligned = int(saved_bs * resume_batches / cfg.batch_size)
+                    print(
+                        T(
+                            f"[resume] batch size changed ({saved_bs} -> {cfg.batch_size}); "
+                            f"skip converted by samples: {resume_batches} -> {aligned} batches "
+                            f"(≈{saved_bs * resume_batches:,} samples already trained)",
+                            f"[恢复] batch 大小变化（{saved_bs} -> {cfg.batch_size}）；"
+                            f"按样本数换算跳过位置：{resume_batches} -> {aligned} 个 batch"
+                            f"（已训练约 {saved_bs * resume_batches:,} 个样本）",
+                        ),
+                        flush=True,
+                    )
+                    resume_batches = aligned
         else:
             start_epoch = ckpt["epoch"] + 1
         best_val = ckpt.get("best_val", float("inf"))
@@ -802,9 +823,11 @@ def train(
                 print(
                     T(
                         f"  [best] epoch {epoch}: val tot={val_losses['total']:.4f} "
-                        "→ saved best.pt (carries EMA weights; export prefers EMA)",
+                        "→ saved best.pt (carries EMA weights; the play-ready "
+                        "inference file auto-exports during the modules stage)",
                         f"  [最佳] 第 {epoch} 轮：验证 tot={val_losses['total']:.4f} "
-                        "→ 已保存 best.pt（携带 EMA 权重；导出优先用 EMA）",
+                        "→ 已保存 best.pt（携带 EMA 权重；可对弈的推理文件将在 "
+                        "modules 阶段自动导出）",
                     ),
                     flush=True,
                 )
@@ -1048,6 +1071,54 @@ def _save_modules_checkpoint(
     )
 
 
+def _auto_export_inference(cfg: TrainConfig, mc: ModelConfig, modules_path: Path) -> None:
+    """Refresh the play-ready decoupled-v2 inference file automatically.
+
+    User directive (2026-12-19): "你现在的模型想要使用我还得导出，不好，做
+    自动导出" — the training run itself regenerates
+    ``<checkpoint_dir>/stargo_inference.safetensors`` after every best
+    update, so no manual ``export_inference.py`` step is needed before
+    playing (engine ``--gtp --inference-weights ...``).
+
+    Best-effort by design: any export failure (missing joint checkpoint,
+    schema mismatch) prints a warning and never kills training. The CLI
+    ``export_inference.py`` remains the manual fallback. Runs on CPU (its
+    own model instance) — no VRAM impact on the training run.
+    """
+    joint_path = cfg.modules_from
+    if not joint_path or not Path(joint_path).is_file():
+        print(
+            T(
+                f"[auto-export] skipped: joint checkpoint not found ({joint_path})",
+                f"[自动导出] 已跳过：找不到 joint 检查点（{joint_path}）",
+            ),
+            flush=True,
+        )
+        return
+    try:
+        import export_inference  # trainer/ root — on sys.path for both CLIs
+
+        out = Path(cfg.checkpoint_dir) / "stargo_inference.safetensors"
+        export_inference.export_decoupled(joint_path, modules_path, out, mc)
+        print(
+            T(
+                f"[auto-export] {out} refreshed — play-ready "
+                f"(engine: --gtp --inference-weights {out})",
+                f"[自动导出] 已刷新 {out}——可直接对弈 "
+                f"(engine: --gtp --inference-weights {out})",
+            ),
+            flush=True,
+        )
+    except Exception as e:
+        print(
+            T(
+                f"[auto-export] FAILED ({e}); run export_inference.py manually if needed",
+                f"[自动导出] 失败（{e}）；如需要请手动运行 export_inference.py",
+            ),
+            flush=True,
+        )
+
+
 # The four decoupled EI pipelines (paper §4.3), in canonical order. The
 # optimizer/checkpoint keys match these names.
 PIPELINE_ORDER = ("f_theta", "g_phi", "style_proxy", "d_psi")
@@ -1146,10 +1217,12 @@ def train_decoupled(
         "d_psi": torch.optim.AdamW(mods["d_psi"].parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay),
     }
 
-    # Replay-skip budget (samples) for a mid-epoch modules resume — same fast
-    # path as the joint stage (dataset marks the trained prefix; metadata-only
-    # probe, weights are loaded again by the resume block below).
+    # Replay-skip budget (samples) for a mid-epoch modules resume — same
+    # exact dataset-level fast path as the joint stage (KataGo-style progress
+    # counters; metadata-only probe, weights are loaded again by the resume
+    # block below).
     resume_skip_samples = 0
+    resume_saved_bs = 0
     if resume_from and Path(resume_from).is_file():
         try:
             _ck_meta = torch.load(resume_from, map_location="cpu", weights_only=True)
@@ -1157,6 +1230,7 @@ def train_decoupled(
                 _saved_bs = (_ck_meta.get("config") or {}).get("batch_size")
                 if _saved_bs:
                     resume_skip_samples = _saved_bs * _ck_meta["batches_done"]
+                    resume_saved_bs = int(_saved_bs)
             del _ck_meta
         except Exception:
             resume_skip_samples = 0
@@ -1171,6 +1245,7 @@ def train_decoupled(
         prefetch_window=cfg.prefetch_window,
         cache_keep=cfg.cache_keep,
         resume_skip_samples=resume_skip_samples,
+        resume_saved_batch_size=resume_saved_bs,
     )
     common_loader: dict = {}
     if cfg.num_workers > 0:
@@ -1198,28 +1273,42 @@ def train_decoupled(
                 opt.load_state_dict(ck["optimizers"][name])
         best_val = ck.get("best_val", float("inf"))
         if ck.get("batches_done", 0) > 0:
-            start_epoch, resume_batches = ck["epoch"], ck["batches_done"]
-            # Batch-size guard (same as the joint resume path): convert the
-            # skip through the sample count when the batch size changed.
-            saved_bs = (ck.get("config") or {}).get("batch_size")
-            if saved_bs and saved_bs != cfg.batch_size:
-                aligned = int(saved_bs * resume_batches / cfg.batch_size)
+            start_epoch = ck["epoch"]
+            if resume_skip_samples > 0:
+                # Fast path (same as the joint resume): the dataset skips the
+                # trained prefix sample-exactly (batch-aware per-worker split,
+                # member-level skip without decoding) — no replay loop needed.
+                resume_batches = 0
                 print(
                     T(
-                        f"[resume] batch size changed ({saved_bs} -> {cfg.batch_size}); "
-                        f"skip converted by samples: {resume_batches} -> {aligned} batches",
-                        f"[恢复] batch 大小变化（{saved_bs} -> {cfg.batch_size}）；"
-                        f"按样本数换算跳过位置：{resume_batches} -> {aligned} 个 batch",
+                        f"[resume] dataset-level exact skip: {resume_skip_samples:,} samples "
+                        f"(≈{ck['batches_done']} batches @ saved bs) already trained — skipped "
+                        f"at the data layer, no replay loop",
+                        f"[恢复] 数据集级精确跳过：已训练 {resume_skip_samples:,} 个样本"
+                        f"（≈{ck['batches_done']} 个 batch，按检查点 batch 大小）——在数据层跳过，"
+                        f"无需回放循环",
                     ),
                     flush=True,
                 )
-                resume_batches = aligned
-            # Fast path: the dataset's _stream_budget already skips the
-            # already-trained prefix (decode-and-discard, no DataLoader
-            # overhead). Set resume_batches=0 so the training loop doesn't
-            # re-iterate the skipped batches through the DataLoader.
-            if resume_skip_samples > 0:
-                resume_batches = 0
+            else:
+                resume_batches = ck["batches_done"]
+                # Batch-size guard fallback (same as the joint resume path):
+                # convert the skip through the sample count when the batch
+                # size changed. Only used when the checkpoint carries no
+                # usable batch size.
+                saved_bs = (ck.get("config") or {}).get("batch_size")
+                if saved_bs and saved_bs != cfg.batch_size:
+                    aligned = int(saved_bs * resume_batches / cfg.batch_size)
+                    print(
+                        T(
+                            f"[resume] batch size changed ({saved_bs} -> {cfg.batch_size}); "
+                            f"skip converted by samples: {resume_batches} -> {aligned} batches",
+                            f"[恢复] batch 大小变化（{saved_bs} -> {cfg.batch_size}）；"
+                            f"按样本数换算跳过位置：{resume_batches} -> {aligned} 个 batch",
+                        ),
+                        flush=True,
+                    )
+                    resume_batches = aligned
         else:
             start_epoch = ck.get("epoch", 0) + 1
         print(
@@ -1418,8 +1507,9 @@ def train_decoupled(
             pos["best_val"] = min(pos["best_val"], vloss["total"])
             if vloss["total"] < best_val:
                 best_val = vloss["total"]
+                _best_path = Path(cfg.checkpoint_dir) / "best_modules.pt"
                 _save_modules_checkpoint(cfg, mods, optimizers, epoch, 0, best_val, trunk_meta,
-                                         Path(cfg.checkpoint_dir) / "best_modules.pt")
+                                         _best_path)
                 print(
                     T(
                         f"  [best] epoch {epoch}: val tot={best_val:.4f} → saved best_modules.pt",
@@ -1427,6 +1517,9 @@ def train_decoupled(
                     ),
                     flush=True,
                 )
+                # Auto-export (user directive 2026-12-19): refresh the
+                # play-ready inference file right after the best update.
+                _auto_export_inference(cfg, mc, _best_path)
     except KeyboardInterrupt:
         path = Path(cfg.checkpoint_dir) / "modules_interrupt.pt"
         if pos["epoch"] >= 0:

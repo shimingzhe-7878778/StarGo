@@ -158,6 +158,7 @@ class StargoDataset(IterableDataset):
         prefetch_window: int = 2,
         cache_keep: bool = False,
         resume_skip_samples: int = 0,
+        resume_saved_batch_size: int = 0,
     ) -> None:
         super().__init__()
         if not archive_paths:
@@ -174,20 +175,22 @@ class StargoDataset(IterableDataset):
         self.cache_dir = cache_dir
         self.prefetch_window = prefetch_window
         self.cache_keep = cache_keep
-        # Replay-skip fast path (user report 2026-12-19: "第一加载太慢"):
-        # mid-epoch resume must not re-decode the already-trained prefix
-        # sample by sample. The blob cache indexes the skipped head members
-        # without extracting their payloads (size-0 index entries), so the
-        # skip phase is a tar header scan, not a full data replay. The budget
-        # is consumed in two places — by _estimate_archive_samples for fully-
-        # skipped no-cache archives, and by __iter__ for partially-skipped
-        # archives — but NEVER both for the same samples (the 2026-12-19
-        # double-counting bug: extraction removed members AND the budget
-        # decremented on their estimates, skipping the untrained tail).
+        # Replay-skip fast path (user report 2026-12-19: "第一加载太慢").
+        # KataGo reference (python/train.py, studied 2026-12-19): the
+        # checkpoint persists exact progress counters (global_step_samples)
+        # and a resumed run never re-consumes trained data — but KataGo
+        # skips at FILE granularity with no sample-level resume. STARGO's
+        # archive stream is finer, so the skip is EXACT at sample level:
+        # the budget counts real samples only (member-level N read from the
+        # npz metadata; sample-level discard for the boundary member) —
+        # never planning estimates, never over-skipping untrained data.
+        # Applied ONCE (first epoch after resume); later epochs train every
+        # sample. resume_saved_batch_size makes the per-worker split
+        # batch-exact (the DataLoader consumes batches round-robin).
         self.resume_skip_samples = max(0, int(resume_skip_samples))
-        self._skip_budget = self.resume_skip_samples
-        self._stream_budget = 0  # remainder after _apply_resume_skip consumes the full-archive share
-        self._fully_skipped: set = set()  # archive paths to skip entirely (no-cache path)
+        self.resume_saved_batch_size = max(0, int(resume_saved_batch_size))
+        self._skip_budget = 0
+        self._skip_applied = False
         # Re-seeded per __iter__ (OS entropy) so parallel workers never share
         # symmetry patterns; KataGo's official loader seeds from os.urandom too.
         self._rng = np.random.default_rng()
@@ -199,49 +202,25 @@ class StargoDataset(IterableDataset):
         return self.archive_paths[info.id : len(self.archive_paths) : info.num_workers]
 
     def _worker_skip_share(self) -> int:
-        """This worker's share of the global replay-skip budget (samples).
+        """This worker's exact share of the replay-skip budget (samples).
 
-        Workers shard archives round-robin (``_archives_for_worker``), so the
-        skip splits the same way: ``skip // n_workers`` plus one extra for the
-        first ``skip % n_workers`` workers. The dataset instance is re-created
-        per worker (spawn), so consuming ``resume_skip_samples`` here is safe.
+        The DataLoader consumes batches round-robin across workers, so after
+        ``batches_done`` global batches, worker w has consumed
+        ``batches_done // n + (1 if w < batches_done % n else 0)`` batches.
+        With ``resume_saved_batch_size`` known the share is batch-exact: no
+        worker skips an untrained sample, none repeats a trained one. Without
+        it (single process, or a checkpoint without a recorded batch size),
+        fall back to an even sample split.
         """
         info = torch.utils.data.get_worker_info()
         n_workers = info.num_workers if info is not None else 1
         wid = info.id if info is not None else 0
         skip = self.resume_skip_samples
+        bs = self.resume_saved_batch_size
+        if bs > 0:
+            batches = skip // bs
+            return (batches // n_workers + (1 if wid < batches % n_workers else 0)) * bs
         return skip // n_workers + (1 if wid < skip % n_workers else 0)
-
-    def _apply_resume_skip(self, cache: Optional["_tgz.NpzBlobCache"], paths: List[str]) -> None:
-        """Compute the stream budget for replay-skip.
-
-        ``_stream_budget`` is set to the full share (all samples to skip).
-        The dataset's decode loop in ``__iter__`` decrements on real decoded
-        samples — no extraction-level skipping, no double-counting. The
-        ``cache`` parameter is accepted for API compatibility but not used
-        (extraction always copies all payloads; the skip is pure decode-
-        and-discard in the dataset).
-
-        For the no-cache path, ``_fully_skipped`` records which archives to
-        skip entirely (no tar stream, no decode at all) — this is a pure
-        performance optimisation (skip reading the archive), not a budget
-        mechanism. The budget still covers all samples via ``_stream_budget``.
-        """
-        share = self._skip_budget
-        if share <= 0 or not paths:
-            return
-        # _stream_budget = the full share. The decode loop in __iter__
-        # decrements on real decoded samples until _stream_budget reaches 0.
-        self._stream_budget = share
-        # _skip_budget: reset to 0 (the budget is now tracked by _stream_budget).
-        self._skip_budget = 0
-        # For the no-cache path, record which archives to skip entirely.
-        # This is a performance optimisation (don't read the archive at all),
-        # not a budget mechanism. The budget still covers all samples.
-        per_archive = 38
-        full = share // per_archive
-        for i in range(full):
-            self._fully_skipped.add(paths[i])
 
     def _decode_npz(self, npz: "np.lib.npyio.NpzFile", source: str) -> Iterator[Dict[str, torch.Tensor]]:
         if not npz.files:
@@ -298,18 +277,18 @@ class StargoDataset(IterableDataset):
     def __iter__(self) -> Iterator[Dict[str, torch.Tensor]]:
         self._rng = np.random.default_rng()
         paths = self._archives_for_worker()
-        # Per-worker replay-skip budget (samples), split round-robin.
-        self._skip_budget = self._worker_skip_share()
-        self._stream_budget = 0
-        self.resume_skip_samples = self._skip_budget
-        # Skip markers are an extraction-time optimisation: they remove head
-        # members from the stream without copying payloads. The budget is
-        # consumed in two mutually exclusive places — _estimate_archive_samples
-        # for fully-skipped no-cache archives, _apply_resume_skip for cache
-        # archives — never both for the same samples (the 2026-12-19
-        # double-counting bug). __iter__'s decode loop uses _stream_budget
-        # (the remainder after _apply_resume_skip), not _skip_budget.
-        use_skip = self._skip_budget > 0 and not self.cache_keep
+        # Replay-skip applies ONCE — the first iteration after a resume.
+        # (persistent_workers keeps the dataset instance, and hence the
+        # _skip_applied flag, alive across epochs; with num_workers=0 the
+        # flag lives in the main-process instance. Those are the only two
+        # modes train()/train_decoupled() use.) Later epochs train every
+        # sample — the budget must NEVER re-apply (the 2026-12-19 multi-epoch
+        # re-skip bug would have discarded a shrinking prefix every epoch).
+        if not self._skip_applied and self.resume_skip_samples > 0:
+            self._skip_applied = True
+            self._skip_budget = self._worker_skip_share()
+        else:
+            self._skip_budget = 0
         cache: Optional[_tgz.NpzBlobCache] = None
         if self.cache_dir:
             cache = _tgz.NpzBlobCache(
@@ -318,12 +297,6 @@ class StargoDataset(IterableDataset):
                 keep=self.cache_keep,
                 max_npz=self.max_npz,
             )
-        # Compute the stream budget and (if cache) declare extraction skips.
-        # Always called when use_skip — _apply_resume_skip handles both the
-        # cache and no-cache paths by setting _stream_budget and _skip_budget.
-        if use_skip:
-            self._apply_resume_skip(cache, paths)
-        if cache is not None:
             cache.start(paths)
         path: Optional[str] = None
         try:
@@ -333,23 +306,26 @@ class StargoDataset(IterableDataset):
                 if cache is not None:
                     # mmap-backed prefetch (falls back to streaming on any
                     # cache failure — training never blocks on the cache).
-                    # Skip markers only exist for fresh extractions (use_skip).
-                    if use_skip:
-                        members = cache.member_iter(path)
-                    else:
-                        members = _tgz.iter_npz_members(path, self.max_npz)
+                    members = cache.member_iter(path)
                 else:
-                    members = self._iter_members_nocache(path) if use_skip else _tgz.iter_npz_members(path, self.max_npz)
+                    members = _tgz.iter_npz_members(path, self.max_npz)
                 for member, npz_bytes in members:
+                    # Member-level exact skip: N read from the npz metadata
+                    # (stored npz — a cheap field read, no sample decoding).
+                    # While the budget covers the whole member, skip it
+                    # without decoding a single sample; the boundary member
+                    # falls through to the decode loop, which discards the
+                    # remaining budget sample-exactly.
+                    if self._skip_budget > 0:
+                        with _tgz.open_npz(npz_bytes) as probe:
+                            n = probe[F_BINARY].shape[0] if F_BINARY in probe.files else 0
+                        if n > 0 and n <= self._skip_budget:
+                            self._skip_budget -= n
+                            continue
                     with _tgz.open_npz(npz_bytes) as npz:
                         for sample in self._decode_npz(npz, member):
-                            # Replay-skip: _stream_budget decrements on
-                            # decoded samples (real payload) until it
-                            # reaches 0. All samples have payload (no
-                            # extraction-level skipping), so the budget
-                            # covers the first _stream_budget samples.
-                            if self._stream_budget > 0:
-                                self._stream_budget -= 1
+                            if self._skip_budget > 0:
+                                self._skip_budget -= 1
                                 continue
                             if self.augment:
                                 sample = apply_random_symmetry(sample, self._rng)
@@ -361,45 +337,6 @@ class StargoDataset(IterableDataset):
                 if path is not None:
                     cache.release(path)  # early exit: drop the in-flight blob
                 cache.shutdown()
-
-    def _iter_members_nocache(self, path: str):
-        """Streaming member reader that honours a declared replay skip.
-
-        Without the blob cache there is no index to skip at: fully-skipped
-        archives are not read at all (no tar stream, no decode), boundary
-        archives are streamed and their samples decoded-and-discarded by
-        ``_stream_budget`` in ``__iter__`` (cheap — no collate, no GPU).
-
-        The budget was already consumed by ``_apply_resume_skip`` (called
-        from ``__iter__`` before the archive loop), so this method does NOT
-        re-decrement — the 2026-12-19 double-counting fix: extraction-level
-        skip removes members from the stream, and the budget covers the
-        *remaining* samples only.
-        """
-        if path in self._fully_skipped:
-            # Fully-skipped archive: don't read it at all.
-            return
-        yield from _tgz.iter_npz_members(path, self.max_npz)
-
-    @staticmethod
-    def _estimate_archive_samples(path: str) -> int:
-        """Rough samples-per-archive estimate for the no-cache skip path.
-
-        Counts npz members by streaming the tar headers (payloads are NOT
-        read — a header scan only), times 38 samples per member. Used solely
-        to keep the no-cache replay-skip from over-consuming the budget.
-        """
-        import tarfile
-
-        try:
-            members = 0
-            with tarfile.open(path, mode="r|gz") as tf:
-                for m in tf:
-                    if m.isfile() and m.name.endswith(".npz"):
-                        members += 1
-            return members * 38
-        except Exception:
-            return 38  # unreadable → single-archive estimate; budget caps it
 
 
 def discover_archives(data_dir: str) -> List[str]:
@@ -420,6 +357,7 @@ def build_datasets(
     prefetch_window: int = 2,
     cache_keep: bool = False,
     resume_skip_samples: int = 0,
+    resume_saved_batch_size: int = 0,
 ) -> tuple[StargoDataset, StargoDataset]:
     """Split archives by day: last ``val_fraction`` -> val, the rest -> train.
 
@@ -453,6 +391,7 @@ def build_datasets(
         prefetch_window=prefetch_window,
         cache_keep=cache_keep,
         resume_skip_samples=resume_skip_samples,
+        resume_saved_batch_size=resume_saved_batch_size,
     )
     # Augmentation policy (user decision 2026-12-11): random D4 symmetries
     # (flips + rotations) on the training set ONLY — no hash-based
@@ -461,6 +400,7 @@ def build_datasets(
     train_ds = StargoDataset(train_archives, augment=True, **common)
     val_common = dict(common)
     val_common["resume_skip_samples"] = 0  # the val pass never replay-skips
+    val_common["resume_saved_batch_size"] = 0
     if val_max_npz is not None:
         val_common["max_npz"] = val_max_npz
     val_ds = StargoDataset(val_archives or train_archives[:1], **val_common)

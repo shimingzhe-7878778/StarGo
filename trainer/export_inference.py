@@ -36,6 +36,17 @@ policy/value/score-head export):
 The tree-state vector is zero-filled here and in the Rust direct-play path
 (the npz data carries no MCTS tree state; §3.4 documents the placeholder).
 
+Two entry points:
+
+  1. CLI (manual):
+
+       python export_inference.py --joint <joint.pt> --modules <modules.pt>
+
+  2. Programmatic (automatic — user directive 2026-12-19 "做自动导出"):
+     `stargo.trainer.train_decoupled` calls `export_decoupled()` after every
+     best_modules.pt update, so the play-ready file is refreshed by the
+     training run itself and no manual export step is needed.
+
 Inputs:
   --joint     the Pipeline-1 warmup checkpoint (backbone+Titans weights;
               EMA preferred when present)
@@ -113,48 +124,51 @@ def realistic_globals(komi: float = 7.5, white_to_move: bool = False) -> list[fl
     return g
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--joint", type=Path, required=True,
-                    help="Pipeline-1 warmup checkpoint (backbone+Titans; EMA preferred)")
-    ap.add_argument("--modules", type=Path, required=True,
-                    help="decoupled-stage checkpoint (the five module state dicts)")
-    ap.add_argument("--out", type=Path, default=None,
-                    help="output safetensors path (default: <modules dir>/stargo_inference.safetensors)")
-    ap.add_argument("--variant", choices=["smoke", "mini", "full"], default="mini",
-                    help="model config the checkpoints were trained with")
-    ap.add_argument("--seed", type=int, default=1234, help="golden-input RNG seed")
-    ap.add_argument("--no-ema", action="store_true", help="force raw joint weights")
-    args = ap.parse_args()
+def export_decoupled(
+    joint_path,
+    modules_path,
+    out_path=None,
+    model_cfg: "ModelConfig | None" = None,
+    seed: int = 1234,
+    use_ema: bool = True,
+    variant_label: str | None = None,
+) -> Path:
+    """Build the decoupled-v2 inference file from a joint + modules checkpoint.
 
-    out = args.out or args.modules.parent / "stargo_inference.safetensors"
-    cfg = {"smoke": ModelConfig.smoke, "mini": ModelConfig.mini, "full": ModelConfig}[args.variant]()
-    print(f"building STARGO ({args.variant} config) on CPU ...")
+    Returns the output path. Raises on any failure (missing checkpoint,
+    schema mismatch, BN-fold drift) — callers that treat the export as a
+    best-effort refresh (the trainer's auto-export) wrap this in try/except.
+    """
+    cfg = model_cfg if model_cfg is not None else ModelConfig.mini()
+    variant = variant_label or "auto"
+    joint_path = Path(joint_path)
+    modules_path = Path(modules_path)
+    out = Path(out_path) if out_path else modules_path.parent / "stargo_inference.safetensors"
+    print(f"building STARGO ({variant} config) on CPU ...")
 
     # ---- frozen trunk from the joint checkpoint ----
     model = STARGO(cfg)
-    jckpt = torch.load(args.joint, map_location="cpu", weights_only=False)
-    use_ema = jckpt.get("ema_state_dict") is not None and not args.no_ema
-    if use_ema:
+    jckpt = torch.load(joint_path, map_location="cpu", weights_only=False)
+    if use_ema and jckpt.get("ema_state_dict") is not None:
         model.load_state_dict(jckpt["ema_state_dict"])
-        print(f"[trunk] loaded EMA weights from {args.joint} (epoch {jckpt.get('epoch')})")
+        print(f"[trunk] loaded EMA weights from {joint_path} (epoch {jckpt.get('epoch')})")
     else:
         model.load_state_dict(jckpt["model_state_dict"])
-        print(f"[trunk] loaded raw weights from {args.joint} (epoch {jckpt.get('epoch')})")
+        print(f"[trunk] loaded raw weights from {joint_path} (epoch {jckpt.get('epoch')})")
     model.eval()
 
     # ---- decoupled modules ----
-    mckpt = torch.load(args.modules, map_location="cpu", weights_only=False)
+    mckpt = torch.load(modules_path, map_location="cpu", weights_only=False)
     if mckpt.get("stage") != "modules":
-        raise SystemExit(f"{args.modules}: not a modules-stage checkpoint (stage={mckpt.get('stage')!r})")
+        raise SystemExit(f"{modules_path}: not a modules-stage checkpoint (stage={mckpt.get('stage')!r})")
     mods = {name: cls(cfg) for name, cls in MODULE_PREFIXES.items()}
     for name, m in mods.items():
         m.load_state_dict(mckpt[name])
         m.eval()
-    print(f"[modules] loaded from {args.modules} (epoch {mckpt.get('epoch')})")
+    print(f"[modules] loaded from {modules_path} (epoch {mckpt.get('epoch')})")
 
     # ---- golden inputs ----
-    torch.manual_seed(args.seed)
+    torch.manual_seed(seed)
     n_golden = 2
     planes = torch.randn(n_golden, cfg.num_planes, cfg.board, cfg.board)
     globals_t = torch.zeros(n_golden, cfg.global_dim)
@@ -223,11 +237,11 @@ def main() -> None:
         "format": "pt",
         "model": "stargo-inference",
         "schema": "decoupled-v2",
-        "variant": args.variant,
-        "joint_checkpoint": str(args.joint),
+        "variant": variant,
+        "joint_checkpoint": str(joint_path),
         "joint_epoch": str(jckpt.get("epoch", "")),
-        "joint_weights": "ema" if use_ema else "raw",
-        "modules_checkpoint": str(args.modules),
+        "joint_weights": "ema" if (use_ema and jckpt.get("ema_state_dict") is not None) else "raw",
+        "modules_checkpoint": str(modules_path),
         "modules_epoch": str(mckpt.get("epoch", "")),
         "num_planes": str(cfg.num_planes),
         "board": str(cfg.board),
@@ -256,7 +270,7 @@ def main() -> None:
         "rules_scoring": "area",
         "rules_tax": "none",
         "rules_suicide_legal": "0",
-        "seed": str(args.seed),
+        "seed": str(seed),
     }
     write_safetensors(tensors, metadata, out)
 
@@ -265,6 +279,27 @@ def main() -> None:
     for name in ("f_theta", "g_phi", "d_psi"):
         m = mods[name]
         print(f"  {name}: {sum(p.numel() for p in m.parameters()):,} params")
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--joint", type=Path, required=True,
+                    help="Pipeline-1 warmup checkpoint (backbone+Titans; EMA preferred)")
+    ap.add_argument("--modules", type=Path, required=True,
+                    help="decoupled-stage checkpoint (the five module state dicts)")
+    ap.add_argument("--out", type=Path, default=None,
+                    help="output safetensors path (default: <modules dir>/stargo_inference.safetensors)")
+    ap.add_argument("--variant", choices=["smoke", "mini", "full"], default="mini",
+                    help="model config the checkpoints were trained with")
+    ap.add_argument("--seed", type=int, default=1234, help="golden-input RNG seed")
+    ap.add_argument("--no-ema", action="store_true", help="force raw joint weights")
+    args = ap.parse_args()
+
+    cfg = {"smoke": ModelConfig.smoke, "mini": ModelConfig.mini, "full": ModelConfig}[args.variant]()
+    out = export_decoupled(
+        args.joint, args.modules, args.out, cfg, args.seed, not args.no_ema, args.variant
+    )
     print("\nverify with:")
     print(f"  cd engine && cargo run -- --verify-inference --inference-weights {out}")
 
