@@ -602,6 +602,23 @@ def train(
     if cfg.auto_batch:
         cfg.batch_size = calibrate_batch_size(model, mc, cfg, device)
 
+    # Replay-skip budget (samples) for a mid-epoch resume — the dataset marks
+    # the already-trained prefix so the skip phase is an index scan, not a
+    # full data replay (fast path; user report 2026-12-19 "第一加载太慢").
+    # Metadata-only probe (weights are loaded again by the resume block below;
+    # this read touches only the small dict fields).
+    resume_skip_samples = 0
+    if resume_from and Path(resume_from).is_file():
+        try:
+            _ck_meta = torch.load(resume_from, map_location="cpu", weights_only=True)
+            if isinstance(_ck_meta, dict) and _ck_meta.get("batches_done", 0) > 0:
+                _saved_bs = (_ck_meta.get("config") or {}).get("batch_size")
+                if _saved_bs:
+                    resume_skip_samples = _saved_bs * _ck_meta["batches_done"]
+            del _ck_meta
+        except Exception:
+            resume_skip_samples = 0  # unreadable → the resume block reports it
+
     # Data
     train_ds, val_ds = build_datasets(
         cfg.data_dir,
@@ -612,6 +629,7 @@ def train(
         cache_dir=cfg.cache_dir,
         prefetch_window=cfg.prefetch_window,
         cache_keep=cfg.cache_keep,
+        resume_skip_samples=resume_skip_samples,
     )
     # persistent_workers keeps the worker processes (and their tar/gzip
     # streams) alive across epochs — without it every epoch re-pays the full
@@ -701,6 +719,12 @@ def train(
                     flush=True,
                 )
                 resume_batches = aligned
+            # Fast path: the dataset's _stream_budget already skips the
+            # already-trained prefix (decode-and-discard, no DataLoader
+            # overhead). Set resume_batches=0 so train_epoch doesn't
+            # re-iterate the skipped batches through the DataLoader.
+            if resume_skip_samples > 0:
+                resume_batches = 0
         else:
             start_epoch = ckpt["epoch"] + 1
         best_val = ckpt.get("best_val", float("inf"))
@@ -1122,6 +1146,21 @@ def train_decoupled(
         "d_psi": torch.optim.AdamW(mods["d_psi"].parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay),
     }
 
+    # Replay-skip budget (samples) for a mid-epoch modules resume — same fast
+    # path as the joint stage (dataset marks the trained prefix; metadata-only
+    # probe, weights are loaded again by the resume block below).
+    resume_skip_samples = 0
+    if resume_from and Path(resume_from).is_file():
+        try:
+            _ck_meta = torch.load(resume_from, map_location="cpu", weights_only=True)
+            if isinstance(_ck_meta, dict) and _ck_meta.get("batches_done", 0) > 0:
+                _saved_bs = (_ck_meta.get("config") or {}).get("batch_size")
+                if _saved_bs:
+                    resume_skip_samples = _saved_bs * _ck_meta["batches_done"]
+            del _ck_meta
+        except Exception:
+            resume_skip_samples = 0
+
     train_ds, val_ds = build_datasets(
         cfg.data_dir,
         val_fraction=cfg.val_fraction,
@@ -1131,6 +1170,7 @@ def train_decoupled(
         cache_dir=cfg.cache_dir,
         prefetch_window=cfg.prefetch_window,
         cache_keep=cfg.cache_keep,
+        resume_skip_samples=resume_skip_samples,
     )
     common_loader: dict = {}
     if cfg.num_workers > 0:
@@ -1174,6 +1214,12 @@ def train_decoupled(
                     flush=True,
                 )
                 resume_batches = aligned
+            # Fast path: the dataset's _stream_budget already skips the
+            # already-trained prefix (decode-and-discard, no DataLoader
+            # overhead). Set resume_batches=0 so the training loop doesn't
+            # re-iterate the skipped batches through the DataLoader.
+            if resume_skip_samples > 0:
+                resume_batches = 0
         else:
             start_epoch = ck.get("epoch", 0) + 1
         print(

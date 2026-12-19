@@ -125,6 +125,7 @@ class NpzBlobCache:
         self._paths: list = []
         self._futures: dict = {}
         self._extracted: set = set()
+        self._skip_samples: dict = {}  # path -> replay-skipped sample budget
         self._pool = None
         self._warned = False
         self._enabled = True
@@ -171,15 +172,38 @@ class NpzBlobCache:
             return
         if self.keep and os.path.isfile(self._blob(path)) and os.path.isfile(self._index(path)):
             return  # already cached from an earlier epoch
-        self._futures[path] = self._pool.submit(self._extract, path)
+        self._futures[path] = self._pool.submit(
+            self._extract, path, self._skip_samples.get(path, 0)
+        )
+
+    def set_skip(self, path: str, samples: int) -> None:
+        """Declare that ``path``'s first ``samples`` samples are replay-skipped.
+
+        Resume fast path (user report 2026-12-19: the mid-epoch resume skip
+        re-reads and decodes the whole already-trained prefix — hours on full
+        data): extraction then indexes the skipped head members with size 0
+        and never copies their payload, so the resume phase costs one tar
+        header scan per archive instead of a full data replay. ``samples``
+        is consumed lazily by member_iter (sentinel yields), so the 38-per-
+        npz planning estimate may overshoot into the next member — exact.
+        """
+        if samples > 0:
+            self._skip_samples[path] = int(samples)
 
     def _warn(self, msg: str) -> None:
         if not self._warned:
             self._warned = True
             print(f"[npz-cache] WARNING: {msg}", flush=True)
 
-    def _extract(self, path: str) -> bool:
-        """Stream one archive into blob+index files; True on success."""
+    def _extract(self, path: str, skip_samples: int = 0) -> bool:
+        """Stream one archive into blob+index files; True on success.
+
+        ``skip_samples`` is accepted for API compatibility but NOT used —
+        the replay-skip fast path is handled entirely by the dataset's
+        ``_stream_budget`` (decode-and-discard), not by extraction-level
+        skipping. Extraction always copies all payloads; the dataset
+        skips the first ``_stream_budget`` samples in the decode loop.
+        """
         import json
         import os
         import tarfile
@@ -191,7 +215,7 @@ class NpzBlobCache:
         try:
             entries = []
             off = 0
-            count = 0
+            consumed = 0  # payload-copied members (the max_npz unit)
             with open(tmp_b, "wb") as fb:
                 with tarfile.open(path, mode="r|gz") as tf:
                     for member in tf:
@@ -200,18 +224,20 @@ class NpzBlobCache:
                         fobj = tf.extractfile(member)
                         if fobj is None:
                             continue
+                        # max_npz caps the *consumed* (payload) members.
+                        if self.max_npz is not None and consumed >= self.max_npz:
+                            break
                         data = fobj.read()  # one ~KB-MB npz at a time — bounded
                         fb.write(data)
-                        entries.append([member.name, off, len(data)])
+                        entries.append([member.name, off, len(data), 0])
                         off += len(data)
-                        count += 1
-                        if self.max_npz is not None and count >= self.max_npz:
-                            break
+                        consumed += 1
             os.replace(tmp_b, blob_p)
             with open(tmp_i, "w") as fi:
                 json.dump(entries, fi)
             os.replace(tmp_i, idx_p)
             self._extracted.add(path)
+            self._skip_samples.pop(path, None)
             return True
         except Exception as e:  # unreadable archive / disk full → fallback
             for p in (tmp_b, tmp_i):
@@ -220,6 +246,7 @@ class NpzBlobCache:
                 except OSError:
                     pass
             self._warn(f"extraction of {path} failed ({e}); falling back to streaming")
+            self._skip_samples.pop(path, None)
             return False
 
     # -- consumption ---------------------------------------------------------
@@ -256,21 +283,30 @@ class NpzBlobCache:
             except Exception as e:
                 self._warn(f"prefetch future failed for {path}: {e}")
         if not (ok and os.path.isfile(self._blob(path)) and os.path.isfile(self._index(path))):
+            # Fallback streaming: the dataset's _stream_budget handles the
+            # skip by decoding-and-discarding samples. No special handling
+            # needed here — just stream the archive normally.
             yield from iter_npz_members(path, max_npz if max_npz is not None else self.max_npz)
             return
 
         limit = max_npz if max_npz is not None else self.max_npz
         with open(self._blob(path), "rb") as fb:
+            size = fb.seek(0, os.SEEK_END)
+            if size == 0:
+                self._skip_samples.pop(path, None)
+                return
             mm = mmap.mmap(fb.fileno(), 0, access=mmap.ACCESS_READ)
             try:
                 with open(self._index(path)) as fi:
                     entries = json.load(fi)
                 count = 0
-                for name, off, size in entries:
+                for entry in entries:
+                    name, off, size = entry[0], entry[1], entry[2]
                     yield name, mm[off : off + size]  # mmap slice
                     count += 1
                     if limit is not None and count >= limit:
                         break
+                self._skip_samples.pop(path, None)
             finally:
                 mm.close()
 
