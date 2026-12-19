@@ -131,17 +131,24 @@ if [ -n "$RESUME" ] && [ "$RESUME" = "resume" ]; then
 fi
 
 # ---------- Pre-flight: GPU VRAM ----------
-if command -v nvidia-smi >/dev/null 2>&1; then
-    FREE_MB="$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -1 | tr -d ' ')"
+# Driver-provided NVML API (user directive 2026-12-19): stargo/gpu.py binds
+# libnvidia-ml.so.1 via ctypes (zero pip dependencies; nvidia-smi is only a
+# last-resort fallback inside gpu.py). Invoked by file path so the stargo
+# package __init__ (torch import) is never triggered. The script never kills
+# processes — it only informs.
+GPU_LINE="$("$PYTHON" "$SCRIPT_DIR/stargo/gpu.py" --report 2>/dev/null || true)"
+FREE_MB="$("$PYTHON" "$SCRIPT_DIR/stargo/gpu.py" --free-mb 2>/dev/null || true)"
+if [ -n "$FREE_MB" ]; then
+    say "GPU: ${GPU_LINE}" "GPU：${GPU_LINE}"
     say "GPU free VRAM: ${FREE_MB} MiB" "GPU 空闲显存：${FREE_MB} MiB"
     if [ "$FREE_MB" -lt 6000 ]; then
-        say "WARNING: free VRAM < 6GB — something (e.g. llama-server) may still be running." "警告：空闲显存 < 6GB——可能仍有程序（如 llama-server）在占用。"
+        say "WARNING: free VRAM < 6GB — something (e.g. llama-server) may still be running (see the process list above)." "警告：空闲显存 < 6GB——可能仍有程序（如 llama-server）在占用（见上方进程列表）。"
         say "This script never kills processes — close VRAM consumers yourself, or cancel with EPOCHS=0 bash $0." "本脚本绝不会杀进程——请自行关闭显存占用方，或用 EPOCHS=0 bash $0 取消。"
         say "Continuing in 5s anyway (PyTorch will error out if VRAM is truly insufficient)..." "5 秒后继续（若显存确实不足，PyTorch 会报错）..."
         sleep 5
     fi
 else
-    say "WARNING: nvidia-smi not found" "警告：未找到 nvidia-smi"
+    say "WARNING: no GPU info available — the NVML library and nvidia-smi both failed" "警告：拿不到显卡信息——NVML 库与 nvidia-smi 均不可用"
 fi
 
 # ---------- Training ----------

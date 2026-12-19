@@ -108,6 +108,10 @@ cd trainer && python tests/smoke_test.py
 
 - Training: Python 3.15 free-threaded + PyTorch 2.15 (CUDA); run with
   `PYTHON_GIL=0` (required by the triton 3.9.0 binding on free-threading).
+- GPU telemetry uses the NVIDIA driver's own NVML management API
+  (`trainer/stargo/gpu.py`, bound via ctypes to `libnvidia-ml.so.1` — a system
+  dependency shipped with the driver, no extra pip package; tested on driver
+  615.71.10 / RTX 5090 D v2). `nvidia-smi` is only a last-resort fallback.
 - Runtime/inference: pure Rust (`engine/`), no Python on the play path.
 - Compatibility priority: Linux x86_64 + NVIDIA CUDA first, then Windows.
 

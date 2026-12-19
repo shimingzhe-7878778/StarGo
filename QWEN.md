@@ -44,7 +44,8 @@ stargo/
 **训练环境 venv**：`/home/shimingzhe/stargo_env315t/bin/python`（2026-11-21 建立并验证）
 - Python **3.15.2 free-threading build（无 GIL）**，uv 托管（`uv python install 3.15t`）
 - torch **2.15.0+cu132**（PyPI 默认 wheel 捆绑 CUDA 13.2 栈：cudnn 9.26 / nccl 2.30 / cublas 13.4 + triton 3.9.0）、torchvision 0.29.2、torchaudio 2.11.1、numpy 2.5.5、sgfmill 1.1.1
-- GPU：NVIDIA GeForce RTX 5090 D v2（24GB，compute capability 12.0），CUDA 13.2 与驱动 615.71 兼容，已验证 matmul/Conv/Transformer 前向反向
+- GPU：NVIDIA GeForce RTX 5090 D v2（24GB，compute capability 12.0），CUDA 13.2 与驱动 **615.71.10**（CUDA UMD 13.4）兼容，已验证 matmul/Conv/Transformer 前向反向
+- **显卡数据获取走驱动自带 NVML API（用户指令 2026-12-19）**：`trainer/stargo/gpu.py` 用 ctypes 直接绑定 `libnvidia-ml.so.1`（随驱动安装的系统库，**零新增 pip 依赖**；Windows 侧为 `nvml.dll`），提供驱动版本/设备名/显存 total-used-free/计算进程列表；`nvidia-smi` 子进程仅作最后回退。`train_gpu.sh` 预检已改走此模块（按文件路径直跑，不触发 stargo 包的 torch 导入）。trainer.py 内部的 `torch.cuda.memory_allocated/mem_get_info` 保持 torch（本就是 CUDA 驱动级调用，且含 NVML 看不到的进程内分配器状态）。依赖声明写在 `requirements.txt` 头部注释 + README 环境节
 - ⚠️ **GPU 显存 ~23GB 被 llama-server 推理后端占用**（它是编码 Agent 自身的后端，**严禁 kill**）：空闲仅 ~0.7–1.4GB，完整/mini 模型目前都无法上 GPU 训练；训练用 `--device cpu`，GPU 训练需用户自行腾出显存后进行
 - ⚠️ **运行训练脚本必须加 `PYTHON_GIL=0`（或 `-Xgil=0`）**：triton 3.9.0 的 C 绑定未声明 free-threading 安全，默认导入时会把整个解释器的 GIL 重新启用，无 GIL 特性失效；且运行中途切换 GIL 状态会引发 cuDNN 报错。triton 目前只有 3.9.0，无更新的补丁可升级，此环境变量是必须的。
 - 旧 venv `/home/shimingzhe/stargo_env`（Python 3.12.14 + torch 2.13.0+cu130）暂保留作回退，确认新环境稳定后可删除。

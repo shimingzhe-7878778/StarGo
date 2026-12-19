@@ -1,3 +1,11 @@
+# Python training-side dependencies (STARGO, MIT).
+#
+# System dependency (ships with the NVIDIA driver — NOT a pip package):
+# GPU telemetry uses the driver's own NVML management API, bound directly via
+# ctypes in trainer/stargo/gpu.py (libnvidia-ml.so.1 on Linux / nvml.dll on
+# Windows). Tested against driver 615.71.10 (RTX 5090 D v2, CUDA UMD 13.4);
+# nvidia-smi is only a last-resort fallback inside gpu.py. No extra wheel is
+# required — keep the NVIDIA driver installed and this works everywhere.
 torch==2.15.0
 torchvision==0.29.2
 torchaudio==2.11.1
