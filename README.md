@@ -118,6 +118,9 @@ cd trainer && python tests/smoke_test.py
 ## License & attribution
 
 MIT — see [`LICENSE`](LICENSE). This project reads and mirrors the KataGo
-`npzs` training-data format and references KataGo source for feature
-semantics; KataGo is MIT-licensed (© David J Wu and contributors). Full
-attribution: [`NOTICE.md`](NOTICE.md).
+`npzs` training-data format, references KataGo source for feature semantics
+and (for the checkpoint/resume design) its official `python/train.py`
+training loop; KataGo is MIT-licensed (© David J Wu and contributors).
+Parts of this codebase were developed with the assistance of AI coding
+agents (Qwen Code); all AI-assisted output is reviewed, tested, and adopted
+by the STARGO contributors. Full attribution: [`NOTICE.md`](NOTICE.md).

@@ -38,6 +38,10 @@ compile_commands.json
 .zvec-grep/
 .qwen/
 
+# KataGo source clone — local reference material only (attribution in NOTICE.md);
+# never committed (upstream repo is the authoritative source)
+/KataGo/
+
 # Temporary files
 *.tmp
 .DS_Store

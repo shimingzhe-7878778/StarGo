@@ -31,7 +31,8 @@ stargo/
 ├── checkpoints/          # 训练检查点（*.pt / *.safetensors 被 gitignore；含 mini_run/best.pt）
 ├── train/
 │   └── frozen_backbone/  # 冻结主干检查点存放位置（当前为空）
-└── logs/                 # train_*.log 文本日志 + tb_*/ TensorBoard events
+├── logs/                 # train_*.log 文本日志 + tb_*/ TensorBoard events
+└── KataGo/               # KataGo 源码本地克隆（用户 2026-12-19 放入，仅对照参考；已 gitignore，永不提交）
 ```
 
 ## 技术栈与环境
@@ -150,3 +151,4 @@ cd ../engine && cargo run -- --verify-weights --weights ../checkpoints/stargo_he
 2. **数据盘是外接存储（/run/media/...）**：157GB、每日归档 879MB，全量遍历或全量解压非常耗时且占用磁盘；优先用 `tar -tzf` 列表 + 单文件解压做探查。
 3. 日志与论文中的模块命名（f_θ/g_φ/d_ψ、Titans、LFCS、规则专家、元控制器）以 `PAPER.md` 为权威定义；涉及论文概念时先读对应章节（架构 3.x、训练管线 4.x、算法伪码第 5 章）。**SG-MAS 已彻底移除**（2026-12-05 论文修订删除原 §3.13；2026-12-06 engine 代码与文档同步清理，模块数 16→15）；`PROJECT_STATUS.md` 为 Phase 1 历史快照，保留原记录并加移除注记。
 4. 论文是概念性框架，数值阈值与具体超参"留待开源参考实现"——本目录的日志配置是当前实际使用的训练参数基线。
+5. **KataGo 源码参考（用户决策 2026-12-19）**：仓库根 `KataGo/` 是用户克隆的 KataGo 官方源码（`.gitignore` 已排除，永不提交），作对照阅读参考——训练/续训逻辑参考其 `python/train.py`（checkpoint 持久化 `train_state`/`global_step_samples`、恢复时按文件粒度跳过已消费数据）、数据格式参考其 `cpp/dataio/trainingwrite.h` 与 `python/katago/train/data_processing_pytorch.py`。参考声明与 **AI 辅助开发声明**（部分代码/测试/文档由 Qwen Code 辅助完成，贡献者审核采纳）均已写入 `NOTICE.md` 与 `README.md` 的 License & attribution 节——今后新增对外文档时保持这两处声明同步。

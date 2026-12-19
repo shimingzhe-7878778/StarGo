@@ -54,8 +54,27 @@ STARGO 以 MIT 许可开源（见 `LICENSE`，Copyright (c) 2026 STARGO Contribu
     ground truth 做往返一致性验证。
   - 以上实现均为 STARGO 按公开格式规范独立编写，未逐字拷贝 KataGo 源码；
     相关文件头部均已附 KataGo 版权与许可声明。
+  - **训练/续训逻辑参考（2026-12-19）**：`trainer/stargo/trainer.py` 的
+    检查点与断点续训设计（`save_checkpoint` / `--resume` / EMA 验证）
+    对照阅读了 KataGo 官方 `python/train.py` 的 checkpoint 机制
+    （`train_state` 持久化 `global_step_samples` 等进度计数、恢复时按
+    文件粒度跳过已消费数据、不做到样本级精确跳读）与
+    `python/katago/train/` 下的数据处理/训练循环辅助模块。STARGO 的
+    实现（样本级精确续训、mmap 流式归档管线）为独立编写，仅借鉴其
+    "检查点记录消费进度 + 恢复时避免重复消费" 的设计思想。
+    KataGo 源码以本地克隆形式存于仓库根 `KataGo/`（已加入
+    `.gitignore`，永不提交），仅作对照参考。
 - **论文引用**: `PAPER.md` 参考文献 [12]（D. J. Wu, "KataGo Go engine,"
   version 1.18, 2026）。
+
+## AI 辅助开发声明
+
+本项目部分代码、测试与文档由 AI 编程助手（Qwen Code）辅助完成，包括：
+Rust 规则引擎与特征移植、Python 训练管线（数据加载、检查点、自动批
+大小标定、NVML 显存遥测）、权重桥导出与验证工具，以及本说明文档的
+撰写与修订。所有 AI 辅助产出均由 STARGO 贡献者审核、测试并采纳；
+项目整体的设计决策、架构与取舍以贡献者为准，代码以 MIT 许可发布
+（见 `LICENSE`）。
 
 ## 其他依赖
 
