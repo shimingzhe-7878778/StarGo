@@ -560,6 +560,25 @@ def train(
             # the batches already trained (data is replay-read, not recomputed).
             start_epoch = ckpt["epoch"]
             resume_batches = batches_done
+            # Batch-size guard: auto-batch may pick a different size on a later
+            # run (different free VRAM). The skip counter is in *current* batch
+            # units, so convert through the sample count recorded in the
+            # checkpoint's config to keep the replay position aligned.
+            saved_bs = (ckpt.get("config") or {}).get("batch_size")
+            if saved_bs and saved_bs != cfg.batch_size:
+                aligned = int(saved_bs * resume_batches / cfg.batch_size)
+                print(
+                    T(
+                        f"[resume] batch size changed ({saved_bs} -> {cfg.batch_size}); "
+                        f"skip converted by samples: {resume_batches} -> {aligned} batches "
+                        f"(≈{saved_bs * resume_batches:,} samples already trained)",
+                        f"[恢复] batch 大小变化（{saved_bs} -> {cfg.batch_size}）；"
+                        f"按样本数换算跳过位置：{resume_batches} -> {aligned} 个 batch"
+                        f"（已训练约 {saved_bs * resume_batches:,} 个样本）",
+                    ),
+                    flush=True,
+                )
+                resume_batches = aligned
         else:
             start_epoch = ckpt["epoch"] + 1
         best_val = ckpt.get("best_val", float("inf"))
@@ -1015,6 +1034,21 @@ def train_decoupled(
         best_val = ck.get("best_val", float("inf"))
         if ck.get("batches_done", 0) > 0:
             start_epoch, resume_batches = ck["epoch"], ck["batches_done"]
+            # Batch-size guard (same as the joint resume path): convert the
+            # skip through the sample count when the batch size changed.
+            saved_bs = (ck.get("config") or {}).get("batch_size")
+            if saved_bs and saved_bs != cfg.batch_size:
+                aligned = int(saved_bs * resume_batches / cfg.batch_size)
+                print(
+                    T(
+                        f"[resume] batch size changed ({saved_bs} -> {cfg.batch_size}); "
+                        f"skip converted by samples: {resume_batches} -> {aligned} batches",
+                        f"[恢复] batch 大小变化（{saved_bs} -> {cfg.batch_size}）；"
+                        f"按样本数换算跳过位置：{resume_batches} -> {aligned} 个 batch",
+                    ),
+                    flush=True,
+                )
+                resume_batches = aligned
         else:
             start_epoch = ck.get("epoch", 0) + 1
         print(
